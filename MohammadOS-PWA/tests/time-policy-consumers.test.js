@@ -163,20 +163,23 @@ test("week calculation reads period-like data without mutating persisted values"
 });
 
 test("SchedulePage and PlannerPage week helpers use policy arithmetic only", () => {
+  // D1.10-H23: the civil day-shift primitive is consolidated into
+  // utils/date.js — the pages must import the canonical helper and must not
+  // grow local copies again.
   const scheduleWeekSection = SCHEDULE_PAGE_SOURCE.slice(
-    SCHEDULE_PAGE_SOURCE.indexOf("function addCivilDays"),
+    SCHEDULE_PAGE_SOURCE.indexOf("function getWeekDates"),
     SCHEDULE_PAGE_SOURCE.indexOf("export default")
   );
   const plannerWeekSection = PLANNER_PAGE_SOURCE.slice(
-    PLANNER_PAGE_SOURCE.indexOf("function addCivilDays"),
+    PLANNER_PAGE_SOURCE.indexOf("function getPersianWeekDates"),
     PLANNER_PAGE_SOURCE.indexOf("// ✅ FIX: New urgency config")
   );
 
-  for (const section of [scheduleWeekSection, plannerWeekSection]) {
-    assert.match(section, /getPolicyDateKey/);
-    assert.match(section, /getPolicyWeekRange/);
-    assert.match(section, /getPolicyWeekKey/);
-    assert.match(section, /parseCivilDateKey/);
+  for (const [section, pageSource] of [[scheduleWeekSection, SCHEDULE_PAGE_SOURCE], [plannerWeekSection, PLANNER_PAGE_SOURCE]]) {
+    assert.match(section, /getPolicyDateKey|getPolicyWeekRange/);
+    assert.match(section, /addCivilDays/);
+    assert.doesNotMatch(section, /function addCivilDays/, "local duplicate must stay dead");
+    assert.match(pageSource, /import \{[^}]*addCivilDays[^}]*\} from "..\/utils\/date"/, "must import the canonical addCivilDays");
     assert.doesNotMatch(section, /\.getDay\(\)/);
     assert.doesNotMatch(section, /\.setDate\(/);
     assert.doesNotMatch(section, /\bdb\./);

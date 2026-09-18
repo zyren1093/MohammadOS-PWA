@@ -7,19 +7,13 @@ import { HabitRepository } from "../repositories/HabitRepository";
 import { saveHabit } from "../app/saveHabit";
 import { deleteHabit } from "../app/deleteHabit";
 import {
+  addCivilDays,
   getDayEnFromDateKey,
   nowMs,
   toPersianDate,
 } from "../utils/date"; // ✅ FIX 3.1
-import { getPolicyTodayKey, parseCivilDateKey } from "../config/timePolicy";
+import { getPolicyTodayKey } from "../config/timePolicy";
 import { AggregationService } from "../service/aggregationService";
-
-function addCivilDays(dateKey, days) {
-  const { year, month, day } = parseCivilDateKey(dateKey);
-  const shifted = new Date(Date.UTC(year, month - 1, day));
-  shifted.setUTCDate(shifted.getUTCDate() + days);
-  return shifted.toISOString().slice(0, 10);
-}
 
 function formatMs(ms) {
   if (isNaN(ms) || ms < 0) return "00:00:00";

@@ -212,9 +212,16 @@ async function applyPulledRecords(records) {
     for (const remote of normalizedRecords) {
       const tableName = ENTITY_TABLES[remote.entity];
       const local = await db[tableName].get(remote.entityId);
-      const localVersion = Number(local?.syncVersion || 0);
+      // D1.10-H12: a local tombstone is deletion memory — a remote row older
+      // than (or equal to) the tombstone must never resurrect or downgrade
+      // the deleted state, even if the local row itself is gone.
+      const tombstone = await db.syncTombstones.get([remote.entity, remote.entityId]);
+      const effectiveVersion = Math.max(
+        Number(local?.syncVersion || 0),
+        Number(tombstone?.version || 0)
+      );
 
-      if (remote.version <= localVersion) {
+      if (remote.version <= effectiveVersion) {
         ignored += 1;
         continue;
       }

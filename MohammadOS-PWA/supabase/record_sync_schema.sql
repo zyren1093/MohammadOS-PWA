@@ -223,16 +223,19 @@ declare
   entity_name text;
   entity_id_value text;
   payload_value jsonb;
+  payload_violation text;
   seeded_at_value timestamptz := now();
   inserted_baseline_count integer;
   existing_record_count bigint;
   inserted_record_count bigint := 0;
+  validated_record_count bigint := 0;
 begin
   if current_user_id is null then
     raise exception 'not_authenticated';
   end if;
 
   if jsonb_typeof(snapshot_payload) is distinct from 'object'
+    or jsonb_typeof(snapshot_payload->'formatVersion') is distinct from 'number'
     or snapshot_payload->>'formatVersion' is distinct from '1'
     or jsonb_typeof(snapshot_payload->'tables') is distinct from 'object'
     or not (
@@ -256,6 +259,57 @@ begin
   if device_id is null or length(trim(device_id)) not between 1 and 160 then
     raise exception 'invalid_sync_device';
   end if;
+
+  -- Validate the complete baseline before creating the marker or writing any
+  -- records. The function call is transactional, and this preflight makes the
+  -- all-or-nothing property explicit at the server trust boundary.
+  for table_entry in
+    select key, value
+      from jsonb_each(snapshot_payload->'tables')
+  loop
+    entity_name := table_entry.key;
+    if entity_name not in (
+      'habits',
+      'courses',
+      'courseSessions',
+      'fixedEvents',
+      'schedules',
+      'dayLogs',
+      'gates',
+      'lifeWheelScores'
+    ) then
+      raise exception 'invalid_sync_entity';
+    end if;
+
+    if jsonb_typeof(table_entry.value) is distinct from 'array' then
+      raise exception 'invalid_sync_entity_records';
+    end if;
+
+    for record_entry in
+      select value
+        from jsonb_array_elements(table_entry.value)
+    loop
+      entity_id_value := nullif(trim(record_entry->>'entityId'), '');
+      payload_value := record_entry->'payload';
+
+      if entity_id_value is null
+        or length(entity_id_value) > 240
+        or jsonb_typeof(payload_value) is distinct from 'object'
+      then
+        raise exception 'invalid_sync_record';
+      end if;
+
+      payload_violation := public.sync_payload_violation(entity_name, payload_value);
+      if payload_violation is not null then
+        raise exception 'invalid_sync_record: %', payload_violation;
+      end if;
+
+      validated_record_count := validated_record_count + 1;
+      if validated_record_count > 10000 then
+        raise exception 'too_many_sync_records';
+      end if;
+    end loop;
+  end loop;
 
   select count(*)
     into existing_record_count
@@ -374,9 +428,12 @@ declare
   payload_value jsonb;
   base_version_value bigint;
   next_version bigint;
-  accepted_item jsonb;
+  stored_operation jsonb;
+  operation_result jsonb;
+  operation_fingerprint text;
   accepted jsonb := '[]'::jsonb;
   conflicts jsonb := '[]'::jsonb;
+  payload_violation text;
 begin
   if current_user_id is null then
     raise exception 'not_authenticated';
@@ -394,6 +451,14 @@ begin
     raise exception 'invalid_sync_device';
   end if;
 
+  -- Serialize all mutation batches for one authenticated owner. This is
+  -- required for CAS correctness when two transactions concurrently create
+  -- the same previously absent record with baseVersion = 0; a row lock alone
+  -- cannot lock a row that does not exist yet.
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(current_user_id::text, 0)
+  );
+
   for mutation in select value from jsonb_array_elements(next_mutations)
   loop
     incoming_op_id := nullif(trim(mutation->>'opId'), '');
@@ -401,21 +466,46 @@ begin
     entity_id_value := nullif(trim(mutation->>'entityId'), '');
     operation_name := nullif(trim(mutation->>'operation'), '');
     payload_value := mutation->'payload';
+
+    if mutation ? 'baseVersion'
+      and (
+        jsonb_typeof(mutation->'baseVersion') not in ('number', 'null')
+        or (
+          jsonb_typeof(mutation->'baseVersion') = 'number'
+          and (
+            mutation->>'baseVersion' !~ '^[0-9]+$'
+            or length(mutation->>'baseVersion') > 19
+            or (
+              length(mutation->>'baseVersion') = 19
+              and mutation->>'baseVersion' > '9223372036854775807'
+            )
+          )
+        )
+      )
+    then
+      conflicts := conflicts || jsonb_build_array(jsonb_build_object(
+        'opId', coalesce(incoming_op_id, 'unknown'),
+        'reason', 'invalid_mutation'
+      ));
+      continue;
+    end if;
+
     base_version_value := case
-      when mutation ? 'baseVersion'
-        and jsonb_typeof(mutation->'baseVersion') = 'number'
-      then (mutation->>'baseVersion')::bigint
+      when jsonb_typeof(mutation->'baseVersion') = 'number'
+        then (mutation->>'baseVersion')::bigint
       else null
     end;
 
     if incoming_op_id is null
       or entity_name is null
       or entity_id_value is null
+      or operation_name is null
       or operation_name not in ('upsert', 'delete')
       or entity_name not in (
         'habits', 'courses', 'courseSessions', 'fixedEvents',
         'schedules', 'dayLogs', 'gates', 'lifeWheelScores'
       )
+      or length(incoming_op_id) > 240
       or length(entity_id_value) > 240
       or (
         operation_name = 'upsert'
@@ -429,14 +519,36 @@ begin
       continue;
     end if;
 
+    operation_fingerprint := md5(
+      current_user_id::text || E'\x1f' ||
+      entity_name || E'\x1f' ||
+      entity_id_value || E'\x1f' ||
+      operation_name || E'\x1f' ||
+      coalesce(payload_value::text, 'null') || E'\x1f' ||
+      coalesce(base_version_value::text, 'null')
+    );
+
+    stored_operation := null;
     select result
-      into accepted_item
+      into stored_operation
      from public.sync_operations
      where user_id = current_user_id
        and sync_operations.op_id = incoming_op_id;
 
-    if accepted_item is not null then
-      accepted := accepted || jsonb_build_array(accepted_item);
+    if stored_operation is not null then
+      -- Legacy operation rows predate fingerprints and cannot prove that a
+      -- replay carries the same immutable mutation identity. Fail closed
+      -- rather than accepting an unverified operation-id reuse.
+      if not (stored_operation ? 'fingerprint')
+        or stored_operation->>'fingerprint' is distinct from operation_fingerprint
+      then
+        conflicts := conflicts || jsonb_build_array(jsonb_build_object(
+          'opId', incoming_op_id,
+          'reason', 'operation_id_conflict'
+        ));
+      else
+        accepted := accepted || jsonb_build_array(stored_operation - 'fingerprint');
+      end if;
       continue;
     end if;
 
@@ -447,6 +559,19 @@ begin
        and entity = entity_name
        and entity_id = entity_id_value
      for update;
+
+    -- D1.10-H7: untrusted payload must satisfy the domain contract before
+    -- any version bookkeeping happens.
+    if operation_name = 'upsert' then
+      payload_violation := public.sync_payload_violation(entity_name, payload_value);
+      if payload_violation is not null then
+        conflicts := conflicts || jsonb_build_array(jsonb_build_object(
+          'opId', incoming_op_id,
+          'reason', payload_violation
+        ));
+        continue;
+      end if;
+    end if;
 
     if current_record.user_id is not null
       and base_version_value is null
@@ -514,21 +639,22 @@ begin
           updated_at = excluded.updated_at,
           updated_by_device = excluded.updated_by_device;
 
-    accepted_item := jsonb_build_object(
+    operation_result := jsonb_build_object(
       'opId', incoming_op_id,
       'entity', entity_name,
       'entityId', entity_id_value,
       'version', next_version,
-      'updatedAt', now()
+      'updatedAt', now(),
+      'fingerprint', operation_fingerprint
     );
     insert into public.sync_operations (
       user_id, op_id, entity, entity_id, result
     )
     values (
-      current_user_id, incoming_op_id, entity_name, entity_id_value, accepted_item
+      current_user_id, incoming_op_id, entity_name, entity_id_value, operation_result
     )
     on conflict (user_id, op_id) do nothing;
-    accepted := accepted || jsonb_build_array(accepted_item);
+    accepted := accepted || jsonb_build_array(operation_result - 'fingerprint');
   end loop;
 
   return jsonb_build_object(

@@ -105,15 +105,15 @@ test("TodayPage uses policy Civil Date for current-day identity", () => {
     "const currentDateKey",
     "const [dayLog"
   );
-  const civilDateArithmeticSection = sourceSection(
-    TODAY_SOURCE,
-    "function addCivilDays",
-    "export default"
-  );
+  // D1.10-H23: TodayPage imports the canonical addCivilDays from utils/date.
+  const civilDateArithmeticSection = TODAY_SOURCE;
 
   assert.match(dateIdentitySection, /getPolicyTodayKey/);
   assert.match(dateIdentitySection, /getDayEnFromDateKey\(targetDateKey\)/);
-  assert.match(civilDateArithmeticSection, /parseCivilDateKey/);
+  assert.match(civilDateArithmeticSection, /import \{[^}]*addCivilDays[^}]*\} from "..\/utils\/date"/,
+    "TodayPage must use the canonical addCivilDays");
+  assert.doesNotMatch(civilDateArithmeticSection, /function addCivilDays/,
+    "the local duplicate must stay removed");
   assert.doesNotMatch(dateIdentitySection, /\btodayKey\(\)/);
   assert.doesNotMatch(dateIdentitySection, /\bgetTodayEn\(\)/);
   assert.doesNotMatch(

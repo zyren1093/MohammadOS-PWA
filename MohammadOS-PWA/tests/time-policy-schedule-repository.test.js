@@ -106,7 +106,9 @@ test("ScheduleRepository getWeekSchedule uses policy week arithmetic without wri
 
   const functionBody = REPOSITORY_SOURCE.slice(functionStart);
 
-  assert.match(REPOSITORY_SOURCE, /parseCivilDateKey/);
+  // D1.10-H23: civil parsing lives inside the canonical addCivilDays
+  // (utils/date.js) — the repository must import the canonical helper.
+  assert.match(REPOSITORY_SOURCE, /import \{[^}]*addCivilDays[^}]*\} from "..\/utils\/date"/);
   assert.match(functionBody, /getPolicyDateKey/);
   assert.match(functionBody, /getPolicyWeekRange/);
   assert.match(REPOSITORY_SOURCE, /getPolicyWeekKey/);

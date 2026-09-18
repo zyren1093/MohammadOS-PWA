@@ -1,6 +1,7 @@
 import { db } from "../db/database";
 import { isSupabaseConfigured, supabase } from "../auth/supabaseClient";
 import { clearOutbox, getClientId, getOutboxSummary } from "./SyncOutbox";
+import { validateLegacyRecords } from "../domain/validation/importValidator";
 
 export const SYNCABLE_TABLES = [
   "habits",
@@ -190,6 +191,19 @@ function countRecords(counts) {
 async function applySnapshot(snapshot) {
   if (!isValidSnapshot(snapshot)) {
     throw new Error("نسخهٔ ابری معتبر نیست یا با این نسخهٔ برنامه سازگار نیست.");
+  }
+
+  // D1.10-H10: the replacement below is destructive (clear + bulkPut), so
+  // EVERY incoming record must satisfy the canonical contract BEFORE any
+  // table is touched. One invalid row rejects the whole snapshot — the
+  // local database stays exactly as it was (fail-closed).
+  for (const tableName of SYNCABLE_TABLES) {
+    const { invalid } = validateLegacyRecords(tableName, snapshot.tables[tableName]);
+    if (invalid.length > 0) {
+      throw new Error(
+        `نسخهٔ ابری حاوی ${invalid.length} رکورد نامعتبر در «${tableName}» است؛ برای محافظت از داده‌های محلی اعمال نشد.`
+      );
+    }
   }
 
   const tables = SYNCABLE_TABLES.map((tableName) => db[tableName]);

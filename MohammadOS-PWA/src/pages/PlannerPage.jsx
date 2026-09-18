@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { ScheduleRepository } from "../repositories/ScheduleRepository";
 import { GateRepository } from "../repositories/GateRepository";
 import { db } from "../db/database";
-import { toPersianDate, nowMs } from "../utils/date";
+import { toPersianDate, nowMs, addCivilDays } from "../utils/date";
 import { importDatedSchedule, importWeeklySchedule } from "../app/ImportService";
 import {
   getPolicyDateKey,
@@ -12,17 +12,9 @@ import {
   getPolicyWeekKey,
   getPolicyWeekRange,
   getPolicyWeekRangeFromKey,
-  parseCivilDateKey,
 } from "../config/timePolicy";
 
 const WEEK_DAYS_SHORT = ["ش", "ی", "د", "س", "چ", "پ", "ج"];
-
-function addCivilDays(dateKey, days) {
-  const { year, month, day } = parseCivilDateKey(dateKey);
-  const shifted = new Date(Date.UTC(year, month - 1, day));
-  shifted.setUTCDate(shifted.getUTCDate() + days);
-  return shifted.toISOString().slice(0, 10);
-}
 
 function getPersianWeekDates(reference = new Date(nowMs()), offset = 0) {
   const referenceDateKey = getPolicyDateKey(reference);

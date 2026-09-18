@@ -1,6 +1,11 @@
 // src/db/database.js
 import Dexie from "dexie";
 import { getHierarchyFields } from "../utils/date";
+import {
+  legacyHierarchyIsValid,
+  prepareLegacyRecords,
+  validateLegacyRecords,
+} from "../domain/validation/importValidator";
 
 export const ACTIVE_ACCOUNT_STORAGE_KEY = "mohammados_active_account";
 const LEGACY_DATABASE_NAME = "MohammadOS";
@@ -42,20 +47,51 @@ function readLegacyTable(tableName) {
  * Move the pre-auth local data into the authenticated owner's private
  * database exactly once. Guest accounts deliberately skip this migration.
  */
+// Tables whose records pass through the canonical import validators.
+// events/logs are write-only telemetry with no domain consumers or
+// invariants (copied as-is, documented in the H report); sync_queue is
+// confirmed dead and intentionally NOT migrated.
+const VALIDATED_LEGACY_TABLES = new Set([
+  "habits", "courses", "courseSessions", "fixedEvents", "schedules",
+  "dayLogs", "gates", "lifeWheelScores", "activeTimer", "drafts",
+]);
+const RAW_LEGACY_TABLES = new Set(["events", "logs"]);
+
 export async function migrateLegacyDataToUser(userId, role) {
-  if (!userId || role !== "owner" || databaseName === LEGACY_DATABASE_NAME) return false;
+  const skippedResult = { migrated: false, imported: 0, skipped: 0, skippedByTable: {} };
+  if (!userId || role !== "owner" || databaseName === LEGACY_DATABASE_NAME) return skippedResult;
 
   const marker = `mohammados_legacy_migrated_${userId}`;
-  if (localStorage.getItem(marker) === "true") return false;
+  if (localStorage.getItem(marker) === "true") return skippedResult;
 
   try {
     await db.open();
+    let imported = 0;
+    let skipped = 0;
+    const skippedByTable = {};
+
     for (const table of db.tables) {
       const rows = await readLegacyTable(table.name);
-      if (rows.length > 0) await table.bulkPut(rows);
+      if (rows.length === 0) continue;
+
+      if (VALIDATED_LEGACY_TABLES.has(table.name)) {
+        const { prepared, skipped: unnormalizable } = prepareLegacyRecords(table.name, rows, { getHierarchyFields });
+        const { valid, invalid } = validateLegacyRecords(table.name, prepared);
+        let tableSkipped = unnormalizable + invalid.length;
+        if (valid.length > 0) await table.bulkPut(valid);
+        imported += valid.length;
+        skipped += tableSkipped;
+        if (tableSkipped > 0) skippedByTable[table.name] = tableSkipped;
+      } else if (RAW_LEGACY_TABLES.has(table.name)) {
+        await table.bulkPut(rows);
+        imported += rows.length;
+      }
+      // every other legacy table (e.g. the dead sync_queue) is intentionally
+      // not migrated into the canonical database.
     }
+
     localStorage.setItem(marker, "true");
-    return true;
+    return { migrated: true, imported, skipped, skippedByTable };
   } catch (error) {
     console.error("Legacy data migration failed:", error);
     throw new Error("انتقال امن اطلاعات قبلی انجام نشد. لطفاً دوباره تلاش کنید.", { cause: error });
@@ -248,7 +284,10 @@ db.version(10)
   })
   .upgrade(async (tx) => {
     await tx.table("dayLogs").toCollection().modify((d) => {
-      Object.assign(d, getHierarchyFields(d.date));
+      // D1.10-H2: never persist NaN hierarchy for malformed legacy dates —
+      // NaN in an indexed field silently drops the index entry forever.
+      const hierarchy = getHierarchyFields(d.date);
+      if (legacyHierarchyIsValid(hierarchy.year, hierarchy.month)) Object.assign(d, hierarchy);
     });
   });
 
@@ -275,7 +314,8 @@ db.version(11)
   })
   .upgrade(async (tx) => {
     await tx.table("dayLogs").toCollection().modify((d) => {
-      Object.assign(d, getHierarchyFields(d.date));
+      const hierarchy = getHierarchyFields(d.date);
+      if (legacyHierarchyIsValid(hierarchy.year, hierarchy.month)) Object.assign(d, hierarchy);
       if (!d.status) d.status = "active";
     });
   });
@@ -342,7 +382,8 @@ db.version(12)
     });
 
     await tx.table("dayLogs").toCollection().modify((d) => {
-      Object.assign(d, getHierarchyFields(d.date));
+      const hierarchy = getHierarchyFields(d.date);
+      if (legacyHierarchyIsValid(hierarchy.year, hierarchy.month)) Object.assign(d, hierarchy);
       if (!d.status) d.status = "active";
     });
   });
@@ -373,8 +414,10 @@ db.version(13)
     await tx.table("lifeWheelScores").toCollection().modify((score) => {
       if (score.startDate) {
         const { year, month } = getHierarchyFields(score.startDate);
-        score.year = year;
-        score.month = month;
+        if (legacyHierarchyIsValid(year, month)) {
+          score.year = year;
+          score.month = month;
+        }
       }
 
       if (!("week" in score)) score.week = null;

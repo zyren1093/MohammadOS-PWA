@@ -70,7 +70,11 @@ export function AuthProvider({ children }) {
       return;
     }
     if (nextProfile?.is_active) {
-      await migrateLegacyDataToUser(nextSession.user.id, nextProfile.role);
+      const legacyResult = await migrateLegacyDataToUser(nextSession.user.id, nextProfile.role);
+      if (legacyResult?.skipped > 0) {
+        // D1.10-H1: skipped legacy rows are reported, never silently dropped.
+        localStorage.setItem(AUTH_NOTICE_STORAGE_KEY, `${legacyResult.skipped} رکورد قدیمی نامعتبر هنگام انتقال اطلاعات نادیده گرفته شد.`);
+      }
       void ProfileService.touchPresence(nextSession.user.id);
     }
     setProfileLoading(false);

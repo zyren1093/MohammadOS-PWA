@@ -51,22 +51,6 @@ export function parseDateKeyLocal(dateKey) {
 }
 
 /**
- * Returns the Gregorian week-of-month (1–5) based on day number.
- *
- * ⚠️  NOT suitable for Persian-calendar logic.
- * "Week of month" has no standard definition in the Persian calendar
- * because each Shamsi month starts on a different Gregorian weekday.
- *
- * Kept only for backward compatibility — no active caller in the
- * codebase depends on this as of v2.0.
- *
- * For Persian week identification use getPersianWeekKey() instead.
- */
-export function getWeekOfMonth(date) {
-  return Math.ceil(date.getDate() / 7);
-}
-
-/**
  * Extracts hierarchy fields from a date string for DB indexing.
  *
  * Only returns `year` and `month` (Gregorian) because:
@@ -118,10 +102,6 @@ export function getDayOfWeekFromDateKey(dateKey) {
   return (jsDay + 1) % 7;   // 0=Sat, 1=Sun, … 6=Fri
 }
 
-export function todayKey() {
-  return getLocalDateKey(new Date());
-}
-
 // D1.10-E1: today's weekday is the Account-Timezone civil day, not the
 // device clock. Reuses the policy projection and the deterministic weekday.
 export function getTodayEn() {
@@ -145,18 +125,6 @@ export function getPolicyMonthAnchor(monthOffset = 0) {
   const [year, month] = getPolicyTodayKey().split("-").map(Number);
   const totalMonths = year * 12 + (month - 1) + monthOffset;
   return { year: Math.floor(totalMonths / 12), month: (totalMonths % 12) + 1 };
-}
-
-export function getISOWeekKey(date = new Date()) {
-  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-
-  const dayNum = d.getDay() || 7;
-  d.setDate(d.getDate() + 4 - dayNum);
-
-  const yearStart = new Date(d.getFullYear(), 0, 1);
-  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
-
-  return `${d.getFullYear()}-W${String(weekNo).padStart(2, "0")}`;
 }
 
 function toPolicyCivilDateKey(date) {
@@ -199,36 +167,6 @@ export function getPersianWeekRange(periodKey) {
     endDate: endDateKey,
     year,
     month,
-    week,
-  };
-}
-
-export function getISOWeekRange(periodKey) {
-  const [yearStr, weekStr] = String(periodKey || "").split("-W");
-  const year = Number(yearStr);
-  const week = Number(weekStr);
-
-  if (!Number.isFinite(year) || !Number.isFinite(week)) {
-    const fallbackDate = new Date();
-    const fallbackKey = getISOWeekKey(fallbackDate);
-    return getISOWeekRange(fallbackKey);
-  }
-
-  const jan4 = new Date(year, 0, 4);
-  const jan4Day = jan4.getDay() || 7;
-  const week1Monday = new Date(year, 0, 4 - jan4Day + 1);
-
-  const monday = new Date(week1Monday);
-  monday.setDate(week1Monday.getDate() + (week - 1) * 7);
-
-  const sunday = new Date(monday);
-  sunday.setDate(monday.getDate() + 6);
-
-  return {
-    startDate: getLocalDateKey(monday),
-    endDate: getLocalDateKey(sunday),
-    year: monday.getFullYear(),
-    month: monday.getMonth() + 1,
     week,
   };
 }

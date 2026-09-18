@@ -1,5 +1,7 @@
 import { validateHabit } from "./habitValidator.js";
 import { isDateKey } from "../../utils/schedule.js";
+import { isSafeExternalUrl } from "../../utils/urlSecurity.js";
+import { normalizeToDateKey } from "../../utils/date.js";
 
 export const IMPORT_TABLES = Object.freeze([
   "dayLogs",
@@ -39,6 +41,16 @@ const VALID_DOMAINS = new Set([
   "social",
   "general",
 ]);
+// D1.10-H5: bounded structures. Rationale: a single day log cannot
+// plausibly exceed a few dozen schedule blocks or habit entries, a gate has
+// tens of criteria, and free-text notes are paragraphs — not documents.
+// These caps stop pathological imports long before heavy processing.
+const MAX_ENTRIES_PER_DAY_LOG = 500;
+const MAX_BLOCKS_PER_SCHEDULE = 500;
+const MAX_CRITERIA_PER_GATE = 200;
+const MAX_ID_LIST_LENGTH = 500;
+const MAX_NOTE_LENGTH = 20000;
+
 const LIFE_WHEEL_DIMENSIONS = new Set([
   "career",
   "health",
@@ -323,10 +335,25 @@ function validateDayLogRecord(record, store, index) {
   }
   if (!Array.isArray(record.entries)) {
     errors.push(errorMessage({ store, record: index, field: "entries", reason: "required field missing or invalid", expected: "array", actual: typeName(record.entries) }));
+  } else if (record.entries.length > MAX_ENTRIES_PER_DAY_LOG) {
+    errors.push(errorMessage({ store, record: index, field: "entries", reason: "too many entries", expected: `at most ${MAX_ENTRIES_PER_DAY_LOG}`, actual: String(record.entries.length) }));
   } else {
     record.entries.forEach((entry, entryIndex) => validateDayLogEntry(entry, store, index, entryIndex, errors));
   }
-  for (const field of ["journalNote", "slipNote", "moodNote", "status"]) optionalString(record, store, index, field, errors, { nullable: true });
+  for (const field of ["journalNote", "slipNote", "moodNote"]) {
+    optionalString(record, store, index, field, errors, { nullable: true });
+    const value = record[field];
+    if (typeof value === "string" && value.length > MAX_NOTE_LENGTH) {
+      errors.push(errorMessage({ store, record: index, field, reason: "value too long", expected: `at most ${MAX_NOTE_LENGTH} characters`, actual: String(value.length) }));
+    }
+  }
+  // D1.10-H3: closed UI-state enum — producers write only active/frozen and
+  // every consumer branches on those two values. null stays legal (lazyMigrate
+  // treats falsy status as "active" and repairs it).
+  const statusValue = record.status;
+  if (statusValue !== undefined && statusValue !== null && statusValue !== "active" && statusValue !== "frozen") {
+    errors.push(errorMessage({ store, record: index, field: "status", reason: "invalid enum value", expected: "active | frozen", actual: typeName(statusValue) }));
+  }
   for (const field of ["mood", "fullDayScore", "year", "month", "week", "dayOfWeek"]) optionalNumber(record, store, index, field, errors, { nullable: true });
   // D1.10-G: the year/month hierarchy feeds where({year, month}) queries
   // (monthly logs, vitals, monthly review) and lazyMigrateDayLog only
@@ -359,7 +386,12 @@ function validateCourse(record, store, index) {
   const errors = validateSimpleIdRecord(record, store, index);
   if (!isObject(record)) return errors;
   requiredString(record, store, index, "name", errors);
-  for (const field of ["instructor", "link", "createdAt", "updatedAt"]) optionalString(record, store, index, field, errors);
+  for (const field of ["instructor", "createdAt", "updatedAt"]) optionalString(record, store, index, field, errors);
+  // D1.10-H4: course links are opened via window.open — only http/https may
+  // enter the database (OWASP: allow-list, reject javascript:/data: schemes).
+  if (record.link !== undefined && record.link !== null && !isSafeExternalUrl(record.link)) {
+    errors.push(errorMessage({ store, record: index, field: "link", reason: "unsafe or non-http(s) URL", expected: "http:// or https:// URL", actual: typeName(record.link) }));
+  }
   for (const field of ["totalEpisodes", "currentEpisode"]) optionalNumber(record, store, index, field, errors);
   optionalBoolean(record, store, index, "isCritical", errors);
   return errors;
@@ -368,7 +400,11 @@ function validateCourse(record, store, index) {
 function validateCourseSession(record, store, index) {
   const errors = validateSimpleIdRecord(record, store, index);
   if (!isObject(record)) return errors;
-  for (const field of ["courseId", "status", "date", "createdAt"]) requiredString(record, store, index, field, errors);
+  for (const field of ["courseId", "date", "createdAt"]) requiredString(record, store, index, field, errors);
+  // D1.10-H3: closed enum — CourseRepository only ever writes "completed".
+  if (record.status !== "completed") {
+    errors.push(errorMessage({ store, record: index, field: "status", reason: "invalid enum value", expected: "completed", actual: typeName(record.status) }));
+  }
   // D1.10-G: session.date is an indexed CIVIL_DATE (CourseRepository writes
   // getPolicyTodayKey()); a non-canonical value corrupts the date index.
   civilDateString(record, store, index, "date", errors);
@@ -390,6 +426,8 @@ function validateSchedule(record, store, index) {
   requiredString(record, store, index, "dayOfWeek", errors);
   if (!Array.isArray(record.schedule)) {
     errors.push(errorMessage({ store, record: index, field: "schedule", reason: "required field missing or invalid", expected: "array", actual: typeName(record.schedule) }));
+  } else if (record.schedule.length > MAX_BLOCKS_PER_SCHEDULE) {
+    errors.push(errorMessage({ store, record: index, field: "schedule", reason: "too many blocks", expected: `at most ${MAX_BLOCKS_PER_SCHEDULE}`, actual: String(record.schedule.length) }));
   } else {
     validateNestedBlocks(record, store, index, "schedule", errors);
   }
@@ -410,10 +448,12 @@ function validateGate(record, store, index) {
   const errors = validateSimpleIdRecord(record, store, index);
   if (!isObject(record)) return errors;
   requiredString(record, store, index, "title", errors);
-  for (const field of ["description", "constraintNote", "deadlineNote", "evidenceLink"]) optionalString(record, store, index, field, errors, { nullable: true });
-  // D1.10-G: deadline participates in civil string comparisons (overdue);
-  // garbage values flip the comparison result.
+  for (const field of ["description", "constraintNote", "deadlineNote"]) optionalString(record, store, index, field, errors, { nullable: true });
+  // D1.10-H4: evidence links are rendered as clickable anchors.
   civilDateString(record, store, index, "deadline", errors, { nullable: true });
+  if (record.evidenceLink !== undefined && record.evidenceLink !== null && !isSafeExternalUrl(record.evidenceLink)) {
+    errors.push(errorMessage({ store, record: index, field: "evidenceLink", reason: "unsafe or non-http(s) URL", expected: "http:// or https:// URL", actual: typeName(record.evidenceLink) }));
+  }
   for (const field of ["dependsOn", "criteria", "linkedRefIds"]) optionalArray(record, store, index, field, errors);
   if (Array.isArray(record.dependsOn)) {
     record.dependsOn.forEach((value, valueIndex) => {
@@ -422,14 +462,18 @@ function validateGate(record, store, index) {
       }
     });
   }
-  if (Array.isArray(record.linkedRefIds)) {
+  if (Array.isArray(record.linkedRefIds) && record.linkedRefIds.length > MAX_ID_LIST_LENGTH) {
+    errors.push(errorMessage({ store, record: index, field: "linkedRefIds", reason: "too many entries", expected: `at most ${MAX_ID_LIST_LENGTH}`, actual: String(record.linkedRefIds.length) }));
+  } else if (Array.isArray(record.linkedRefIds)) {
     record.linkedRefIds.forEach((value, valueIndex) => {
       if (typeof value !== "string") {
         errors.push(errorMessage({ store, record: index, field: `linkedRefIds[${valueIndex}]`, reason: "invalid nested field type", expected: "string", actual: typeName(value) }));
       }
     });
   }
-  if (Array.isArray(record.criteria)) {
+  if (Array.isArray(record.criteria) && record.criteria.length > MAX_CRITERIA_PER_GATE) {
+    errors.push(errorMessage({ store, record: index, field: "criteria", reason: "too many criteria", expected: `at most ${MAX_CRITERIA_PER_GATE}`, actual: String(record.criteria.length) }));
+  } else if (Array.isArray(record.criteria)) {
     record.criteria.forEach((criterion, criterionIndex) => {
       if (!isObject(criterion)) {
         errors.push(errorMessage({ store, record: index, field: `criteria[${criterionIndex}]`, reason: "nested record must be an object", expected: "object", actual: typeName(criterion) }));
@@ -535,6 +579,103 @@ function validateTopLevelMetadata(payload, errors) {
   if (payload.schemaVersion !== undefined && (typeof payload.schemaVersion !== "number" || !Number.isFinite(payload.schemaVersion))) {
     errors.push(errorMessage({ store: "payload", field: "schemaVersion", reason: "invalid metadata type", expected: "finite number", actual: typeName(payload.schemaVersion) }));
   }
+}
+
+// D1.10-H1: legacy rows are UNTRUSTED. READ → NORMALIZE → VALIDATE.
+// Returns { prepared, skipped } where prepared rows are canonical-contract
+// candidates and skipped rows could not be normalized into the contract.
+// D1.10-H2: the canonical numeric hierarchy invariant — finite integers,
+// month 1..12. Single source of truth for migration guards and lazy repair.
+export function legacyHierarchyIsValid(year, month) {
+  return Number.isInteger(year) && Number.isInteger(month) && month >= 1 && month <= 12;
+}
+const LEGACY_HIERARCHY_VALID = legacyHierarchyIsValid;
+
+export function prepareLegacyRecords(tableName, rows, { getHierarchyFields }) {
+  const prepared = [];
+  let skipped = 0;
+  for (const source of rows) {
+    if (!source || typeof source !== "object") { skipped += 1; continue; }
+    const row = { ...source };
+
+    if (tableName === "dayLogs") {
+      row.date = normalizeToDateKey(row.date);
+      if (!row.date) { skipped += 1; continue; }
+      const hierarchy = getHierarchyFields(row.date);
+      if (LEGACY_HIERARCHY_VALID(hierarchy.year, hierarchy.month)) Object.assign(row, hierarchy);
+      if (!Array.isArray(row.entries)) row.entries = [];
+      if (!row.status) row.status = "active";
+    } else if (tableName === "habits") {
+      if (row.date !== undefined && row.date !== null) {
+        const date = normalizeToDateKey(row.date);
+        if (!date) { skipped += 1; continue; }
+        row.date = date;
+      }
+      if (row.lastEmaDate !== undefined && row.lastEmaDate !== null) {
+        row.lastEmaDate = normalizeToDateKey(row.lastEmaDate);
+      }
+      if (!row.recurrence || typeof row.recurrence !== "object" || Array.isArray(row.recurrence)) {
+        row.recurrence = { type: "daily" };
+      } else {
+        if (!row.recurrence.type) row.recurrence.type = "daily";
+        if (row.recurrence.type === "weekly" && !Array.isArray(row.recurrence.days)) row.recurrence.days = [];
+      }
+      if (!row.domain) row.domain = "general";
+    } else if (tableName === "courseSessions") {
+      const date = normalizeToDateKey(row.date);
+      if (!date) { skipped += 1; continue; }
+      row.date = date;
+    } else if (tableName === "schedules") {
+      if (!row.scheduleMode) {
+        row.scheduleMode = /^\d{4}-\d{2}-\d{2}$/.test(row.dayOfWeek) ? "one_off_event" : "weekly_template";
+      }
+      if (row.scheduleMode !== "weekly_template" && !row.dateKey) {
+        row.dateKey = /^\d{4}-\d{2}-\d{2}$/.test(row.dayOfWeek) ? row.dayOfWeek : null;
+      }
+      let rejected = false;
+      for (const field of ["dateKey", "startDate", "endDate"]) {
+        if (row[field]) {
+          const date = normalizeToDateKey(row[field]);
+          if (!date) { rejected = true; break; }
+          row[field] = date;
+        }
+      }
+      if (rejected) { skipped += 1; continue; }
+    } else if (tableName === "gates") {
+      if (row.deadline) row.deadline = normalizeToDateKey(row.deadline);
+    } else if (tableName === "lifeWheelScores") {
+      let rejected = false;
+      for (const field of ["startDate", "endDate"]) {
+        if (row[field]) {
+          const date = normalizeToDateKey(row[field]);
+          if (!date) { rejected = true; break; }
+          row[field] = date;
+        }
+      }
+      if (rejected) { skipped += 1; continue; }
+    } else if (tableName === "activeTimer") {
+      const date = normalizeToDateKey(row.dayLogDate);
+      if (!date) { skipped += 1; continue; }
+      row.dayLogDate = date;
+    }
+    prepared.push(row);
+  }
+  return { prepared, skipped };
+}
+
+// D1.10-H1: single canonical per-table validator, reused by the legacy
+// data migration so the legacy path can never drift from the import
+// contract. Returns the valid rows plus the indexes that were rejected.
+export function validateLegacyRecords(tableName, records) {
+  const validator = RECORD_VALIDATORS[tableName];
+  if (!validator) return { valid: records.slice(), invalid: [] };
+  const valid = [];
+  const invalid = [];
+  records.forEach((record, index) => {
+    if (validator(record, tableName, index).length === 0) valid.push(record);
+    else invalid.push(index);
+  });
+  return { valid, invalid };
 }
 
 export function validateImportPayload(payload) {

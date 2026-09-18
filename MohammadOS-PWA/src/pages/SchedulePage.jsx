@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { ScheduleRepository } from "../repositories/ScheduleRepository";
 import { DayLogRepository } from "../repositories/DayLogRepository";
 import { exportScheduleToIcs } from "../app/exportSchedule";
-import { nowMs } from "../utils/date";
+import { addCivilDays, nowMs } from "../utils/date";
 import { SCHEDULE_MODES } from "../utils/schedule";
 import {
   getPolicyDateKey,
@@ -26,13 +26,6 @@ const dayNamesEn = ["sunday", "monday", "tuesday", "wednesday", "thursday", "fri
 const dayNamesFa = ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه"];
 const weekDaysShort = ["ش", "ی", "د", "س", "چ", "پ", "ج"];
 const satToSunMap = [6, 0, 1, 2, 3, 4, 5];
-
-function addCivilDays(dateKey, days) {
-  const { year, month, day } = parseCivilDateKey(dateKey);
-  const shifted = new Date(Date.UTC(year, month - 1, day));
-  shifted.setUTCDate(shifted.getUTCDate() + days);
-  return shifted.toISOString().slice(0, 10);
-}
 
 function getPolicyDayIndex(dateKey) {
   const { year, month, day } = parseCivilDateKey(dateKey);

@@ -7,14 +7,8 @@ import {
   getDateRangeInclusive,
   isDateKey,
 } from "../utils/schedule";
-import { getDayEnFromDateKey } from "../utils/date";
-import {
-  getPolicyDateKey,
-  getPolicyWeekKey,
-  getPolicyWeekRange,
-  getPolicyWeekRangeFromKey,
-  parseCivilDateKey,
-} from "../config/timePolicy";
+import { addCivilDays, getDayEnFromDateKey } from "../utils/date";
+import { getPolicyDateKey, getPolicyWeekKey, getPolicyWeekRange, getPolicyWeekRangeFromKey } from "../config/timePolicy";
 import { enqueueMutation, enqueueMutations } from "../sync/SyncOutbox";
 
 function validateBlocks(scheduleData) {
@@ -39,13 +33,6 @@ function sortBlocks(blocks) {
     const [bh, bm] = (b.startTime || "99:99").split(":").map(Number);
     return (ah * 60 + am) - (bh * 60 + bm);
   });
-}
-
-function addCivilDays(dateKey, days) {
-  const { year, month, day } = parseCivilDateKey(dateKey);
-  const shifted = new Date(Date.UTC(year, month - 1, day));
-  shifted.setUTCDate(shifted.getUTCDate() + days);
-  return shifted.toISOString().slice(0, 10);
 }
 
 export const ScheduleRepository = {

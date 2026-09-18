@@ -1,4 +1,5 @@
 // src/pages/AddPage.jsx
+import { isSafeExternalUrl } from "../utils/urlSecurity";
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { ScheduleRepository } from "../repositories/ScheduleRepository";
 import { CourseRepository } from "../repositories/CourseRepository";
@@ -1061,7 +1062,7 @@ export default function AddPage() {
                     </button>
                     {c.link && (
                       <button
-                        onClick={() => window.open(c.link, '_blank', 'noopener,noreferrer')}
+                        onClick={() => isSafeExternalUrl(c.link) && window.open(c.link, '_blank', 'noopener,noreferrer')}
                         className="border border-sky-500/30 text-sky-400 px-3 py-1.5 rounded text-[10px] font-mono hover:bg-sky-500/10 transition"
                       >
                         🔗 LINK

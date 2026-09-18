@@ -1,6 +1,7 @@
 // src/repositories/DayLogRepository.js
 
 import { db } from "../db/database";
+import { legacyHierarchyIsValid } from "../domain/validation/importValidator";
 import { ScheduleRepository } from "./ScheduleRepository";
 import {
   normalizeToDateKey,
@@ -187,10 +188,13 @@ async function lazyMigrateDayLog(dayLog) {
 
   const dateKey = normalizeToDateKey(dayLog.date);
   const hierarchyMissing = dayLog.year == null || dayLog.month == null;
+  // D1.10-H2: NaN/garbage hierarchy is not "present" — repair it like a
+  // missing value (NaN == null is false, so the old condition kept it forever).
+  const hierarchyInvalid = !legacyHierarchyIsValid(dayLog.year, dayLog.month);
   const entries = Array.isArray(dayLog.entries) ? dayLog.entries : [];
   const refShapeMissing = entries.some((entry) => !("refId" in entry));
 
-  if (dayLog.date !== dateKey || hierarchyMissing || refShapeMissing || !dayLog.status) {
+  if (dayLog.date !== dateKey || hierarchyMissing || hierarchyInvalid || refShapeMissing || !dayLog.status) {
     const now = new Date().toISOString();
     const hierarchy = getHierarchyFields(dateKey);
 
