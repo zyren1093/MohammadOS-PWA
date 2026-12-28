@@ -18,7 +18,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -26,8 +26,21 @@ import { pathToFileURL } from "node:url";
 
 const PROJECT_ROOT = process.cwd();
 const p = (rel) => pathToFileURL(path.resolve(PROJECT_ROOT, rel)).href;
+const SYNC_PAGE_SOURCE = readFileSync(
+  path.resolve(PROJECT_ROOT, "src/pages/SyncPage.jsx"),
+  "utf8"
+);
 
 const TMP = mkdtempSync(path.join(tmpdir(), "h-sync-"));
+
+test("manual snapshot restore requires an explicit destructive confirmation", () => {
+  assert.match(SYNC_PAGE_SOURCE, /SNAPSHOT_RESTORE_WARNING/);
+  assert.match(SYNC_PAGE_SOURCE, /confirmSnapshotPull/);
+  assert.doesNotMatch(
+    SYNC_PAGE_SOURCE,
+    /onClick=\{\(\) => void runAction\("pull"/
+  );
+});
 
 const HOOKS_SOURCE = `
 const STUBS = {

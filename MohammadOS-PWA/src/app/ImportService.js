@@ -2,7 +2,11 @@
 import { db } from "../db/database";
 import { ScheduleRepository } from "../repositories/ScheduleRepository";
 import { getDateRangeInclusive, isDateKey, SCHEDULE_MODES } from "../utils/schedule";
-import { IMPORT_TABLES as VALIDATED_IMPORT_TABLES, validateImportPayload } from "../domain/validation/importValidator";
+import {
+  IMPORT_TABLES as VALIDATED_IMPORT_TABLES,
+  validateImportPayload,
+  validateLegacyRecords,
+} from "../domain/validation/importValidator";
 
 // ✅ Nazer 2 Fix: Corrected table names to match database.js schema
 export const IMPORT_TABLES = VALIDATED_IMPORT_TABLES;
@@ -232,6 +236,21 @@ export async function importRoadmapFromJSON(jsonText, replaceExisting = false) {
     throw new Error("فرمت Roadmap نامعتبر است (باید شامل آرایه gates باشد).");
   }
 
+  // Phase I (D2 fail-closed): gate identity is title→UUID; duplicate titles
+  // would collide on the primary key and silently collapse gates, so an
+  // ambiguous import is rejected instead of partially persisted.
+  const titleCounts = new Map();
+  for (const gateData of parsed.gates) {
+    const title = gateData?.title;
+    titleCounts.set(title, (titleCounts.get(title) || 0) + 1);
+  }
+  const duplicatedTitles = [...titleCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([title]) => title);
+  if (duplicatedTitles.length > 0) {
+    throw new Error(`عنوان Gate تکراری است: ${duplicatedTitles.join("، ")}`);
+  }
+
   // D1.10-G: gate deadline is a Civil Date — the overdue logic compares it
   // as a civil string, and the generic backup validator never sees this
   // path, so garbage or numeric values must be rejected here explicitly.
@@ -282,6 +301,17 @@ export async function importRoadmapFromJSON(jsonText, replaceExisting = false) {
       progress: 0
     };
     importedGates.push(gate);
+  }
+
+  // Phase I (D2): imported content passes the canonical domain contract
+  // before persistence. This path writes via db.gates directly, so without
+  // this check a hostile/AI-generated gate (non-string title, unsafe
+  // evidenceLink scheme, malformed criteria) would bypass validation.
+  const { invalid } = validateLegacyRecords("gates", importedGates);
+  if (invalid.length > 0) {
+    throw new Error(
+      `اعتبارسنجی Gate ناموفق بود (ردیف‌های ${invalid.map((i) => i + 1).join("، ")}). عنوان باید متن معتبر و لینک مدرک باید http/https باشد.`
+    );
   }
 
   await db.transaction("rw", db.gates, db.importHistory, async () => {

@@ -6,7 +6,7 @@ import { ImportService, IMPORT_TABLES } from "../app/ImportService";
 import { AggregationService } from "../service/aggregationService";
 import { exportToJSON, exportToCSV } from "../app/exportData";
 import {
-  addCivilDays, getPolicyMonthAnchor, getPersianWeekKey, getPersianWeekRange, getDayEnFromDateKey, getLocalDateKey, toPersianDate, toPersianNumber, toPersianWeekRangeLabel,
+  addCivilDays, getPolicyMonthAnchor, getPersianWeekKey, getPersianWeekRange, getDayEnFromDateKey, toPersianDate, toPersianNumber, toPersianWeekRangeLabel,
 } from "../utils/date";
 import { getPolicyTodayKey } from "../config/timePolicy";
 
@@ -26,13 +26,6 @@ const DOMAINS = [
 const MOOD_LABELS = { 1: "😫 خیلی بد", 2: "😕 بد", 3: "😐 معمولی", 4: "🙂 خوب", 5: "😄 عالی" };
 const HEATMAP_LEVELS = ["bg-os-border/20", "bg-emerald-500/30", "bg-emerald-500/50", "bg-emerald-500/70", "bg-emerald-500"];
 const DOMAIN_COLORS = { learning: "#3B82F6", fitness: "#10B981", discipline: "#F59E0B", work: "#8B5CF6", rest: "#64748B", social: "#EC4899" };
-
-function addDaysToDateKey(dateKey, amount) {
-  const [y, m, d] = dateKey.split("-").map(Number);
-  const date = new Date(y, m - 1, d);
-  date.setDate(date.getDate() + amount);
-  return getLocalDateKey(date);
-}
 
 function durationMinutes(startTime, endTime) {
   if (!startTime || !endTime) return 0;
@@ -81,7 +74,7 @@ export default function ReportsPage() {
   const [aiGuideStep, setAiGuideStep] = useState(1);
   const [scheduleMode, setScheduleMode] = useState("weekly_template");
   const [datedStartDate, setDatedStartDate] = useState(getPolicyTodayKey());
-  const [datedEndDate, setDatedEndDate] = useState(addDaysToDateKey(getPolicyTodayKey(), 29));
+  const [datedEndDate, setDatedEndDate] = useState(addCivilDays(getPolicyTodayKey(), 29));
 
   const lastExportRaw = localStorage.getItem("mohammados_last_export");
   const lastExportDate = lastExportRaw ? new Intl.DateTimeFormat("fa-IR", { dateStyle: "short", timeStyle: "short" }).format(new Date(lastExportRaw)) : null;
@@ -123,7 +116,7 @@ export default function ReportsPage() {
         const weekAnchorKey = addCivilDays(getPolicyTodayKey(), weekOffset * 7);
         const { startDate } = getPersianWeekRange(getPersianWeekKey(weekAnchorKey));
         const dates = [];
-        for (let i = 0; i < 7; i++) dates.push(addDaysToDateKey(startDate, i));
+        for (let i = 0; i < 7; i++) dates.push(addCivilDays(startDate, i));
         const all = await Promise.all(
           dates.map((dateKey) =>
             ScheduleRepository.getScheduleForDate(dateKey, getDayEnFromDateKey(dateKey)).catch(() => null)
@@ -183,9 +176,11 @@ export default function ReportsPage() {
   const moodTrend = useMemo(() => weeklyStats?.moodTrend || [], [weeklyStats]);
 
   const weekDerived = useMemo(() => {
+    // D1.10-E2: the Friday exclusion reads the weekday from the Civil Date
+    // itself — never from a device-local Date parse.
     const activeWeekLogs = weekLogs.filter(l => {
-      if (!l.date) return false; const p = l.date.split('-'); if (p.length < 3) return false;
-      return new Date(parseInt(p[0]), parseInt(p[1]) - 1, parseInt(p[2])).getDay() !== 5;
+      if (!l.date) return false;
+      return getDayEnFromDateKey(l.date) !== "friday";
     });
     const totalDays = activeWeekLogs.length;
     const fullDays = activeWeekLogs.filter(l => l.fullDay).length;
@@ -201,11 +196,11 @@ export default function ReportsPage() {
   const heatmapMap = useMemo(() => { const m = new Map(); heatmapData.forEach(d => m.set(d.date, d.level)); return m; }, [heatmapData]);
   const heatmapDays = useMemo(() => {
     // D1.10-E2: the 90-day window is anchored on the policy civil date;
-    // addDaysToDateKey performs the shift with civil arithmetic.
+    // addCivilDays performs the shift with civil arithmetic.
     const todayKey = getPolicyTodayKey();
     const days = [];
     for (let i = 89; i >= 0; i--) {
-      const date = addDaysToDateKey(todayKey, -i);
+      const date = addCivilDays(todayKey, -i);
       days.push({ date, level: heatmapMap.get(date) || 0 });
     }
     return days;
@@ -227,10 +222,10 @@ export default function ReportsPage() {
         daysMap[dayKey].planned += Number(item.duration) || durationMinutes(item.startTime, item.endTime);
       }
     });
-    const jsToPersian = [1, 2, 3, 4, 5, 6, 0]; const daysArr = ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday"];
     weekLogs.forEach(log => {
-      const dateObj = new Date(`${log.date}T00:00:00`);
-      const dayKey = daysArr[jsToPersian[dateObj.getDay()]];
+      // D1.10-E2: weekday identity comes from the Civil Date via the policy
+      // helper, not from a device-local Date parse.
+      const dayKey = getDayEnFromDateKey(log.date);
       if (dayKey && daysMap[dayKey]) {
         daysMap[dayKey].actual += (log.entries || []).reduce((total, entry) => total + entryActualMinutes(entry), 0);
       }
@@ -745,7 +740,7 @@ export default function ReportsPage() {
                       <label className="text-[10px] font-mono text-os-text/60">شروع<input type="date" value={datedStartDate} onChange={e => setDatedStartDate(e.target.value)} className="mt-1 w-full bg-os-bg border border-os-border rounded p-2 text-xs" /></label>
                       <label className="text-[10px] font-mono text-os-text/60">پایان<input type="date" value={datedEndDate} onChange={e => setDatedEndDate(e.target.value)} className="mt-1 w-full bg-os-bg border border-os-border rounded p-2 text-xs" /></label>
                       <div className="col-span-2 flex gap-2">
-                        {[7, 14, 30].map(days => <button key={days} onClick={() => setDatedEndDate(addDaysToDateKey(datedStartDate, days - 1))} className="flex-1 py-1.5 text-[10px] border border-os-border rounded hover:border-os-accent">{days} روز</button>)}
+                        {[7, 14, 30].map(days => <button key={days} onClick={() => setDatedEndDate(addCivilDays(datedStartDate, days - 1))} className="flex-1 py-1.5 text-[10px] border border-os-border rounded hover:border-os-accent">{days} روز</button>)}
                       </div>
                     </div>
                   )}

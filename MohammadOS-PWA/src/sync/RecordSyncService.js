@@ -1,5 +1,6 @@
 import { isSupabaseConfigured, supabase } from "../auth/supabaseClient";
 import { db } from "../db/database";
+import { serverSyncPayloadViolation } from "../domain/validation/syncPayloadContract";
 import {
   completeMutations,
   getClientId,
@@ -227,6 +228,30 @@ async function applyPulledRecords(records) {
       }
 
       const mutation = mutationByKey.get(getEntityKey(remote.entity, remote.entityId));
+      const payloadViolation = remote.deletedAt
+        ? null
+        : serverSyncPayloadViolation(remote.entity, remote.payload);
+      if (payloadViolation) {
+        conflicts.push({
+          opId: mutation?.opId,
+          entity: remote.entity,
+          entityId: remote.entityId,
+          reason: `invalid_remote_payload:${payloadViolation}`,
+          version: remote.version,
+        });
+        if (mutation) {
+          await db.syncOutbox.put({
+            ...mutation,
+            status: "conflict",
+            nextRetryAt: null,
+            lastError: `نسخهٔ ابری تعارض نامعتبر است (${payloadViolation}).`,
+            conflictVersion: remote.version,
+            conflictRemote: null,
+          });
+        }
+        continue;
+      }
+
       if (mutation) {
         const conflictRemote = {
           payload: remote.payload,
@@ -266,16 +291,6 @@ async function applyPulledRecords(records) {
         continue;
       }
 
-      if (!remote.payload || typeof remote.payload !== "object" || Array.isArray(remote.payload)) {
-        conflicts.push({
-          entity: remote.entity,
-          entityId: remote.entityId,
-          reason: "invalid_remote_payload",
-          version: remote.version,
-        });
-        continue;
-      }
-
       await db[tableName].put({
         ...remote.payload,
         syncVersion: remote.version,
@@ -297,6 +312,12 @@ async function applyConflictRemote(mutation) {
   );
   if (!tableName || !remote || !Number.isFinite(Number(remote.version))) {
     throw new Error("اطلاعات نسخهٔ ابری تعارض ناقص است.");
+  }
+  if (!remote.deletedAt) {
+    const payloadViolation = serverSyncPayloadViolation(mutation.entity, remote.payload);
+    if (payloadViolation) {
+      throw new Error(`نسخهٔ ابری تعارض نامعتبر است (${payloadViolation}).`);
+    }
   }
 
   await db.transaction("rw", [db[tableName], db.syncTombstones, db.syncOutbox], async () => {
@@ -637,10 +658,67 @@ export const RecordSyncService = {
       const response = normalizeResponse(data);
       const accepted = Array.isArray(response.accepted) ? response.accepted : [];
       const conflicts = Array.isArray(response.conflicts) ? response.conflicts : [];
-      const acceptedIds = accepted.map((item) => item?.opId).filter(Boolean);
+      const acceptedItems = accepted.filter((item) => item?.opId);
+      const acceptedIds = acceptedItems.map((item) => item.opId);
 
-      await markAcceptedLocalRecords(accepted, mutationById);
-      await completeMutations(acceptedIds);
+      // Post-acceptance bookkeeping runs in ONE transaction so the version
+      // stamp, the mid-flight re-check below, and the completion are atomic
+      // against concurrent local mutations: a coalescing edit that lands
+      // after the re-check queues behind this transaction and survives.
+      const bookkeepingTables = [
+        ...new Set(Object.values(ENTITY_TABLES).map((tableName) => db[tableName])),
+        db.syncTombstones,
+        db.syncOutbox,
+      ];
+      await db.transaction("rw", bookkeepingTables, async () => {
+        await markAcceptedLocalRecords(accepted, mutationById);
+
+        // P2a mid-flight merge guard: a local edit that lands while this RPC
+        // is in flight coalesces into the SAME opId with a newer payload.
+        // Completing that opId would acknowledge the old payload and
+        // silently drop the newer edit from every future push — the local
+        // row then wears the accepted version, so pulls would ignore the
+        // divergence forever. Re-verify each accepted row still carries
+        // exactly the payload that was sent; a superseded row stays
+        // PENDING, re-based on the accepted version, so the next push
+        // transmits the newer intent and CAS-passes.
+        const sentPayloads = new Map(
+          mutations.map((mutation) => [mutation.opId, mutation.payload])
+        );
+        const outboxRows = [];
+        for (const opId of acceptedIds) {
+          outboxRows.push(await db.syncOutbox.get(opId));
+        }
+        const supersededIds = new Set(
+          outboxRows
+            .filter((row) => row
+              && JSON.stringify(row.payload) !== JSON.stringify(sentPayloads.get(row.opId)))
+            .map((row) => row.opId)
+        );
+        if (supersededIds.size > 0) {
+          const versionByOpId = new Map(
+            acceptedItems.map((item) => [item.opId, Number(item.version)])
+          );
+          const supersededRows = outboxRows.filter(
+            (row) => row && supersededIds.has(row.opId)
+          );
+          await db.syncOutbox.bulkPut(supersededRows.map((row) => ({
+            ...row,
+            // OUTBOX_STATUSES.PENDING is deliberately not imported here — this
+            // module (and its probe harness stubs) already use raw status
+            // literals such as "conflict" throughout.
+            status: "pending",
+            baseVersion: Number.isFinite(versionByOpId.get(row.opId))
+              ? versionByOpId.get(row.opId)
+              : row.baseVersion,
+            attemptCount: 0,
+            nextRetryAt: null,
+            lastError: null,
+          })));
+        }
+        await completeMutations(acceptedIds.filter((id) => !supersededIds.has(id)));
+      });
+
       await markMutationsConflict(conflicts);
 
       const handledIds = new Set([

@@ -1,7 +1,7 @@
 import { db } from "../db/database";
 import { isSupabaseConfigured, supabase } from "../auth/supabaseClient";
 import { clearOutbox, getClientId, getOutboxSummary } from "./SyncOutbox";
-import { validateLegacyRecords } from "../domain/validation/importValidator";
+import { serverSyncPayloadViolation } from "../domain/validation/syncPayloadContract";
 
 export const SYNCABLE_TABLES = [
   "habits",
@@ -74,6 +74,8 @@ function isValidSnapshot(snapshot) {
     && snapshot.formatVersion === 1
     && snapshot.tables
     && typeof snapshot.tables === "object"
+    && !Array.isArray(snapshot.tables)
+    && Object.keys(snapshot.tables).every((tableName) => SYNCABLE_TABLES.includes(tableName))
     && SYNCABLE_TABLES.every((tableName) => Array.isArray(snapshot.tables[tableName]))
   );
 }
@@ -188,31 +190,58 @@ function countRecords(counts) {
   return Object.values(counts).reduce((sum, count) => sum + count, 0);
 }
 
-async function applySnapshot(snapshot) {
+// Sentinel for the destructive-restore outbox guard. Thrown from INSIDE the
+// apply transaction so a pending mutation that appears mid-pull aborts the
+// whole snapshot instead of being destroyed by the trailing clearOutbox().
+class OutboxNotEmptyError extends Error {
+  constructor() {
+    super(
+      "ابتدا تغییرات محلی را همگام‌سازی کنید یا تعارض‌ها را حل کنید؛ بازگرداندن نسخهٔ ابری در این حالت کارهای هم‌زمان‌نشده را حذف می‌کند."
+    );
+    this.name = "OutboxNotEmptyError";
+  }
+}
+
+async function applySnapshot(snapshot, { requireEmptyOutbox = false } = {}) {
   if (!isValidSnapshot(snapshot)) {
     throw new Error("نسخهٔ ابری معتبر نیست یا با این نسخهٔ برنامه سازگار نیست.");
   }
 
-  // D1.10-H10: the replacement below is destructive (clear + bulkPut), so
-  // EVERY incoming record must satisfy the canonical contract BEFORE any
-  // table is touched. One invalid row rejects the whole snapshot — the
-  // local database stays exactly as it was (fail-closed).
+  // D1.10-H10 / Phase III: the replacement below is destructive (clear +
+  // bulkPut), so EVERY incoming record must satisfy the SERVER sync contract
+  // (mirrored client-side) BEFORE any table is touched. The server is the
+  // authoritative boundary for synced records — validating against the
+  // stricter file-import contract here would permanently reject
+  // server-accepted minimal records. One invalid row rejects the whole
+  // snapshot — the local database stays exactly as it was (fail-closed).
   for (const tableName of SYNCABLE_TABLES) {
-    const { invalid } = validateLegacyRecords(tableName, snapshot.tables[tableName]);
-    if (invalid.length > 0) {
-      throw new Error(
-        `نسخهٔ ابری حاوی ${invalid.length} رکورد نامعتبر در «${tableName}» است؛ برای محافظت از داده‌های محلی اعمال نشد.`
-      );
+    for (const record of snapshot.tables[tableName]) {
+      const violation = serverSyncPayloadViolation(tableName, record);
+      if (violation) {
+        throw new Error(
+          `نسخهٔ ابری حاوی رکورد نامعتبر در «${tableName}» است (${violation})؛ برای محافظت از داده‌های محلی اعمال نشد.`
+        );
+      }
     }
   }
 
   const tables = SYNCABLE_TABLES.map((tableName) => db[tableName]);
-  await db.transaction("rw", tables, async () => {
+  await db.transaction("rw", [...tables, db.syncOutbox], async () => {
+    // The pre-check in pullCloud/autoSync runs outside any transaction, so a
+    // mutation enqueued while the cloud payload is being fetched would slip
+    // past it and then be destroyed by the outbox clear. Checking INSIDE the
+    // apply transaction makes the guard atomic: the mutation either lands
+    // before this check (pull aborts, nothing is touched) or after it (the
+    // clear already happened inside this transaction, so the row survives).
+    if (requireEmptyOutbox && (await db.syncOutbox.count()) > 0) {
+      throw new OutboxNotEmptyError();
+    }
     for (const tableName of SYNCABLE_TABLES) {
       await db[tableName].clear();
       const rows = snapshot.tables[tableName];
       if (rows.length > 0) await db[tableName].bulkPut(rows);
     }
+    if (requireEmptyOutbox) await clearOutbox();
   });
 }
 
@@ -296,11 +325,22 @@ export const SyncService = {
   async pullCloud(userId) {
     assertConfigured(userId);
     await clearRetryState();
+    // Phase III (B2): a destructive cloud restore must never silently discard
+    // unpushed local intent. Fail closed — the user syncs (or resolves
+    // conflicts) first, then pulls deliberately. This pre-check is a fast,
+    // friendly early exit; the authoritative guard runs atomically inside
+    // applySnapshot, because a mutation can still be enqueued while the cloud
+    // payload is being fetched.
+    const outbox = await getOutboxSummary();
+    if (outbox.count > 0) {
+      throw new Error(
+        "ابتدا تغییرات محلی را همگام‌سازی کنید یا تعارض‌ها را حل کنید؛ بازگرداندن نسخهٔ ابری در این حالت کارهای هم‌زمان‌نشده را حذف می‌کند."
+      );
+    }
     const cloud = await getCloudSnapshot(userId);
     if (!cloud) return { status: "empty" };
-    await applySnapshot(cloud.payload);
+    await applySnapshot(cloud.payload, { requireEmptyOutbox: true });
     await saveLocalMeta(userId, cloud, "pull", await fingerprintSnapshot(cloud.payload));
-    await clearOutbox();
     return { status: "synced", cloud };
   },
 
@@ -355,9 +395,20 @@ export const SyncService = {
       return { status: "conflict", cloud, localMeta };
     }
     if (remoteChanged && !localChanged) {
-      await applySnapshot(cloud.payload);
+      // Auto-pull is destructive (snapshot replace), so it carries the same
+      // atomic outbox guard. If pending intent slipped past the fingerprint
+      // check (a mutation enqueued during the fetch), pulling would silently
+      // destroy it — that situation is a real local+remote change, so report
+      // it as a conflict instead of proceeding.
+      try {
+        await applySnapshot(cloud.payload, { requireEmptyOutbox: true });
+      } catch (error) {
+        if (error instanceof OutboxNotEmptyError) {
+          return { status: "conflict", cloud, localMeta };
+        }
+        throw error;
+      }
       await saveLocalMeta(userId, cloud, "auto-pull", await fingerprintSnapshot(cloud.payload));
-      await clearOutbox();
       return { status: "pulled", cloud };
     }
     if (localChanged && !remoteChanged) {

@@ -1,6 +1,7 @@
 // src/repositories/GateRepository.js
 import { db } from "../db/database";
 import { enqueueMutation, enqueueMutations } from "../sync/SyncOutbox";
+import { assertOptionalSafeExternalUrl } from "../utils/urlSecurity";
 
 export const GateRepository = {
   async getAll() {
@@ -29,6 +30,7 @@ export const GateRepository = {
 
   async saveGate(gate) {
     if (!gate?.id) throw new Error("Gate must have an id");
+    assertOptionalSafeExternalUrl(gate.evidenceLink, "gate.evidenceLink");
     await db.transaction("rw", [db.gates, db.syncOutbox], async () => {
       await db.gates.put(gate);
       await enqueueMutation({
@@ -44,6 +46,10 @@ export const GateRepository = {
   async bulkSave(gates) {
     if (!Array.isArray(gates)) throw new Error("gates must be an array");
     if (gates.length === 0) return 0;
+    gates.forEach((gate) => {
+      if (!gate?.id) throw new Error("Gate must have an id");
+      assertOptionalSafeExternalUrl(gate.evidenceLink, "gate.evidenceLink");
+    });
     let saved = 0;
     await db.transaction("rw", [db.gates, db.syncOutbox], async () => {
       await db.gates.bulkPut(gates);
@@ -60,6 +66,10 @@ export const GateRepository = {
 
   async replaceAll(newGates) {
     if (!Array.isArray(newGates)) throw new Error("newGates must be an array");
+    newGates.forEach((gate) => {
+      if (!gate?.id) throw new Error("Gate must have an id");
+      assertOptionalSafeExternalUrl(gate.evidenceLink, "gate.evidenceLink");
+    });
     let saved = 0;
     await db.transaction("rw", [db.gates, db.syncOutbox], async () => {
       const previous = await db.gates.toArray();

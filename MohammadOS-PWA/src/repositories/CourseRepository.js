@@ -3,6 +3,7 @@
 import { db } from "../db/database";
 import { getPolicyTodayKey } from "../config/timePolicy";
 import { enqueueMutation, enqueueMutations } from "../sync/SyncOutbox";
+import { assertOptionalSafeExternalUrl } from "../utils/urlSecurity";
 
 function toSafeNumber(value, fallback = 0) {
   const numberValue = Number(value);
@@ -173,13 +174,16 @@ export const CourseRepository = {
       totalEpisodes
     );
 
+    const link = courseData.link?.trim() || "";
+    assertOptionalSafeExternalUrl(link, "course.link");
+
     const course = {
       id,
       name: courseData.name.trim(),
       instructor: courseData.instructor?.trim() || "",
       totalEpisodes,
       currentEpisode: startEpisode,
-      link: courseData.link?.trim() || "",
+      link,
       isCritical: Boolean(courseData.isCritical),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -233,6 +237,11 @@ export const CourseRepository = {
       ...updatedData,
       updatedAt: nowIso,
     };
+
+    if (Object.prototype.hasOwnProperty.call(updatedData, "link")) {
+      updateFields.link = updatedData.link?.trim() || "";
+      assertOptionalSafeExternalUrl(updateFields.link, "course.link");
+    }
 
     if (Object.prototype.hasOwnProperty.call(updatedData, "totalEpisodes")) {
       updateFields.totalEpisodes = Math.max(

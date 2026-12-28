@@ -43,6 +43,12 @@ function getSyncState(status, isOnline) {
   return { label: "آمادهٔ اتصال", tone: "text-os-text/70", detail: "برای شروع، ارسال یا دریافت را انتخاب کن." };
 }
 
+const SNAPSHOT_RESTORE_WARNING = "این عملیات داده‌های محلی فعلی را جایگزین می‌کند، ممکن است رکوردهای قدیمی را دوباره ظاهر کند و وضعیت فعلی این دستگاه را بازنویسی کند. برای ادامه تأیید کن.";
+
+function confirmSnapshotPull() {
+  return window.confirm(SNAPSHOT_RESTORE_WARNING);
+}
+
 export default function SyncPage() {
   const { user } = useAuth();
   const isOnline = useOnlineStatus();
@@ -133,6 +139,11 @@ export default function SyncPage() {
     }
   }
 
+  async function runSnapshotPull(successText) {
+    if (!confirmSnapshotPull()) return;
+    await runAction("pull", successText);
+  }
+
   async function replaceCloudWithLocal() {
     if (recordStatus?.seeded) return;
     if (!window.confirm("نسخهٔ ابری با داده‌های این دستگاه جایگزین شود؟ دادهٔ ابری قبلی دیگر نسخهٔ اصلی نخواهد بود.")) return;
@@ -154,8 +165,7 @@ export default function SyncPage() {
 
   async function replaceLocalWithCloud() {
     if (recordStatus?.seeded) return;
-    if (!window.confirm("داده‌های محلی این دستگاه با نسخهٔ ابری جایگزین شود؟ قبل از ادامه از دادهٔ فعلی بکاپ بگیر.")) return;
-    await runAction("pull", "نسخهٔ ابری روی این دستگاه دریافت شد.");
+    await runSnapshotPull("نسخهٔ ابری روی این دستگاه دریافت شد.");
   }
 
   async function retryNow() {
@@ -167,7 +177,11 @@ export default function SyncPage() {
     const successText = action === "push"
       ? "تغییرات این دستگاه در فضای ابری ذخیره شد."
       : "نسخهٔ ابری روی این دستگاه دریافت شد.";
-    await runAction(action, successText);
+    if (action === "pull") {
+      await runSnapshotPull(successText);
+    } else {
+      await runAction(action, successText);
+    }
   }
 
   async function refreshRecordStatus() {
@@ -433,7 +447,7 @@ export default function SyncPage() {
           <button type="button" onClick={() => void runAction("push", "داده‌های این دستگاه در فضای ابری ذخیره شد.")} disabled={!isOnline || Boolean(busy) || recordStatus?.seeded} className="rounded-lg bg-os-accent px-4 py-3 text-sm font-black text-os-bg disabled:cursor-not-allowed disabled:opacity-40">
             {busy === "push" ? "در حال ارسال..." : "ارسال این دستگاه به ابر"}
           </button>
-          <button type="button" onClick={() => void runAction("pull", "نسخهٔ ابری روی این دستگاه دریافت شد.")} disabled={!isOnline || Boolean(busy) || recordStatus?.seeded} className="rounded-lg border border-os-accent/60 px-4 py-3 text-sm font-bold text-os-accent hover:bg-os-accent/10 disabled:cursor-not-allowed disabled:opacity-40">
+          <button type="button" onClick={() => void runSnapshotPull("نسخهٔ ابری روی این دستگاه دریافت شد.")} disabled={!isOnline || Boolean(busy) || recordStatus?.seeded} className="rounded-lg border border-os-accent/60 px-4 py-3 text-sm font-bold text-os-accent hover:bg-os-accent/10 disabled:cursor-not-allowed disabled:opacity-40">
             {busy === "pull" ? "در حال دریافت..." : "دریافت نسخهٔ ابری"}
           </button>
         </div>

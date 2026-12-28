@@ -48,8 +48,6 @@ export const TimerRepository = {
    * - تایمر قبلی را حذف می‌کند (فقط یک تایمر همزمان)
    */
   async start(entryRefId, dayLogDate) {
-    await db.activeTimer.clear();
-
     const t = nowMs();
     const timer = {
       id: crypto.randomUUID(),
@@ -62,7 +60,12 @@ export const TimerRepository = {
       updatedAt: isoNow()
     };
 
-    await db.activeTimer.put(timer);
+    // Single-writer invariant (one running timer): clear + put must be
+    // atomic, otherwise a failed put leaves no timer record at all.
+    await db.transaction("rw", db.activeTimer, async () => {
+      await db.activeTimer.clear();
+      await db.activeTimer.put(timer);
+    });
     return timer;
   },
 

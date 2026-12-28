@@ -13,6 +13,7 @@ import {
   toPersianDate,
 } from "../utils/date"; // ✅ FIX 3.1
 import { getPolicyTodayKey } from "../config/timePolicy";
+import { isDateKey } from "../utils/schedule";
 import { AggregationService } from "../service/aggregationService";
 
 function formatMs(ms) {
@@ -65,9 +66,11 @@ export default function TodayPage() {
   const dateParam = searchParams.get("date");
 
   const currentDateKey = getPolicyTodayKey();
-  const targetDateKey = dateParam || currentDateKey;
+  const targetDateKey = dateParam && isDateKey(dateParam)
+    ? dateParam
+    : currentDateKey;
   const targetDayEn = getDayEnFromDateKey(targetDateKey);
-  const isHistorical = Boolean(dateParam);
+  const isHistorical = Boolean(dateParam && isDateKey(dateParam));
 
   const isToday = targetDateKey === currentDateKey;
   const yesterdayKey = addCivilDays(currentDateKey, -1);

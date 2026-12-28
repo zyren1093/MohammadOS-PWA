@@ -26,3 +26,10 @@ export function isSafeExternalUrl(value) {
   }
   return ALLOWED_PROTOCOLS.has(parsed.protocol);
 }
+
+export function assertOptionalSafeExternalUrl(value, fieldName = "URL") {
+  if (value === undefined || value === null || value === "") return;
+  if (!isSafeExternalUrl(value)) {
+    throw new Error(`${fieldName} must be an absolute http(s) URL or empty.`);
+  }
+}

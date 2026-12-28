@@ -149,7 +149,7 @@ test("dated export defaults use the policy date", () => {
     "device-now default must be absent"
   );
   assert.match(source, /useState\(getPolicyTodayKey\(\)\)/, "start default must be the policy date");
-  assert.match(source, /addDaysToDateKey\(getPolicyTodayKey\(\), 29\)/, "end default must shift the policy date civilly");
+  assert.match(source, /addCivilDays\(getPolicyTodayKey\(\), 29\)/, "end default must shift the policy date civilly via the canonical helper");
 });
 
 test("week navigation anchors on the policy date with civil day shifts", () => {
@@ -182,6 +182,6 @@ test("heatmap window is anchored on the policy date", () => {
   assert.ok(heatmap, "heatmapDays block must exist");
   assert.doesNotMatch(heatmap, /new Date\(nowMs\(\)\)/, "device-now heatmap anchor must be absent");
   assert.match(heatmap, /const todayKey = getPolicyTodayKey\(\);/, "heatmap anchor must be the policy date");
-  assert.match(heatmap, /addDaysToDateKey\(todayKey, -i\)/, "heatmap dates must shift the policy date civilly");
+  assert.match(heatmap, /addCivilDays\(todayKey, -i\)/, "heatmap dates must shift the policy date civilly via the canonical helper");
   assert.match(heatmap, /i >= 0; i--/, "90-day reverse iteration must remain intact");
 });

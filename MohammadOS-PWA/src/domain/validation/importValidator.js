@@ -50,6 +50,19 @@ const MAX_BLOCKS_PER_SCHEDULE = 500;
 const MAX_CRITERIA_PER_GATE = 200;
 const MAX_ID_LIST_LENGTH = 500;
 const MAX_NOTE_LENGTH = 20000;
+const MAX_STRING_LENGTH = 20000;
+const MAX_NESTING_DEPTH = 8;
+const MAX_NESTED_ARRAY_LENGTH = 10000;
+const MAX_SERIALIZED_PAYLOAD_BYTES = 5 * 1024 * 1024;
+
+const VALID_SCHEDULE_BLOCK_TYPES = new Set([
+  "course",
+  "fixed",
+  "habit",
+  "break",
+  "event",
+  "flexible",
+]);
 
 const LIFE_WHEEL_DIMENSIONS = new Set([
   "career",
@@ -68,6 +81,73 @@ function typeName(value) {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
   return typeof value;
+}
+
+function serializedByteLength(value) {
+  const serialized = JSON.stringify(value);
+  if (typeof serialized !== "string") return 0;
+  if (typeof TextEncoder === "function") return new TextEncoder().encode(serialized).length;
+  return serialized.length;
+}
+
+function validateBoundedShape(value, store, record, field, errors, depth = 0, seen = new WeakSet()) {
+  if (typeof value === "string") {
+    if (value.length > MAX_STRING_LENGTH) {
+      errors.push(errorMessage({
+        store,
+        record,
+        field,
+        reason: "value too long",
+        expected: `at most ${MAX_STRING_LENGTH} characters`,
+        actual: String(value.length),
+      }));
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (depth >= MAX_NESTING_DEPTH) {
+    errors.push(errorMessage({
+      store,
+      record,
+      field,
+      reason: "nested structure too deep",
+      expected: `at most ${MAX_NESTING_DEPTH} levels`,
+      actual: String(depth + 1),
+    }));
+    return;
+  }
+  if (seen.has(value)) {
+    errors.push(errorMessage({
+      store,
+      record,
+      field,
+      reason: "cyclic structure is not allowed",
+      expected: "JSON-compatible value",
+      actual: "cycle",
+    }));
+    return;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (value.length > MAX_NESTED_ARRAY_LENGTH) {
+      errors.push(errorMessage({
+        store,
+        record,
+        field,
+        reason: "nested array too large",
+        expected: `at most ${MAX_NESTED_ARRAY_LENGTH} items`,
+        actual: String(value.length),
+      }));
+      seen.delete(value);
+      return;
+    }
+    value.forEach((child, index) => validateBoundedShape(child, store, record, `${field}[${index}]`, errors, depth + 1, seen));
+  } else {
+    Object.entries(value).forEach(([key, child]) => {
+      validateBoundedShape(child, store, record, field ? `${field}.${key}` : key, errors, depth + 1, seen);
+    });
+  }
+  seen.delete(value);
 }
 
 function errorMessage({ store, record, field, reason, expected, actual }) {
@@ -153,6 +233,24 @@ function optionalNumber(record, store, index, field, errors, { nullable = false 
     field,
     nullable ? "finite number or null" : "finite number",
     (value) => (typeof value === "number" && Number.isFinite(value)) || (nullable && value === null),
+    errors
+  );
+}
+
+function optionalInteger(record, store, index, field, errors, { nullable = false, min, max } = {}) {
+  optionalType(
+    record,
+    store,
+    index,
+    field,
+    nullable ? "integer or null" : "integer",
+    (value) => {
+      if (nullable && value === null) return true;
+      if (typeof value !== "number" || !Number.isInteger(value)) return false;
+      if (min !== undefined && value < min) return false;
+      if (max !== undefined && value > max) return false;
+      return true;
+    },
     errors
   );
 }
@@ -274,6 +372,26 @@ function validateNestedBlocks(record, store, index, field, errors) {
         }));
       }
     }
+    if (block.type !== undefined && (!VALID_SCHEDULE_BLOCK_TYPES.has(block.type))) {
+      errors.push(errorMessage({
+        store,
+        record: index,
+        field: `${field}[${blockIndex}].type`,
+        reason: "invalid enum value",
+        expected: "course | fixed | habit | break | event | flexible",
+        actual: typeName(block.type),
+      }));
+    }
+    if (block.domain !== undefined && (!VALID_DOMAINS.has(block.domain))) {
+      errors.push(errorMessage({
+        store,
+        record: index,
+        field: `${field}[${blockIndex}].domain`,
+        reason: "invalid enum value",
+        expected: "known domain",
+        actual: typeName(block.domain),
+      }));
+    }
     if (block.isCritical !== undefined && typeof block.isCritical !== "boolean") {
       errors.push(errorMessage({
         store,
@@ -354,7 +472,11 @@ function validateDayLogRecord(record, store, index) {
   if (statusValue !== undefined && statusValue !== null && statusValue !== "active" && statusValue !== "frozen") {
     errors.push(errorMessage({ store, record: index, field: "status", reason: "invalid enum value", expected: "active | frozen", actual: typeName(statusValue) }));
   }
-  for (const field of ["mood", "fullDayScore", "year", "month", "week", "dayOfWeek"]) optionalNumber(record, store, index, field, errors, { nullable: true });
+  for (const field of ["mood", "fullDayScore"]) optionalNumber(record, store, index, field, errors, { nullable: true });
+  optionalInteger(record, store, index, "year", errors, { nullable: true, min: 1, max: 9999 });
+  optionalInteger(record, store, index, "month", errors, { nullable: true, min: 1, max: 12 });
+  optionalInteger(record, store, index, "week", errors, { nullable: true, min: 1, max: 53 });
+  optionalInteger(record, store, index, "dayOfWeek", errors, { nullable: true, min: 0, max: 6 });
   // D1.10-G: the year/month hierarchy feeds where({year, month}) queries
   // (monthly logs, vitals, monthly review) and lazyMigrateDayLog only
   // backfills MISSING hierarchy — a wrong number stays wrong forever and
@@ -389,10 +511,10 @@ function validateCourse(record, store, index) {
   for (const field of ["instructor", "createdAt", "updatedAt"]) optionalString(record, store, index, field, errors);
   // D1.10-H4: course links are opened via window.open — only http/https may
   // enter the database (OWASP: allow-list, reject javascript:/data: schemes).
-  if (record.link !== undefined && record.link !== null && !isSafeExternalUrl(record.link)) {
+  if (record.link !== undefined && record.link !== null && record.link !== "" && !isSafeExternalUrl(record.link)) {
     errors.push(errorMessage({ store, record: index, field: "link", reason: "unsafe or non-http(s) URL", expected: "http:// or https:// URL", actual: typeName(record.link) }));
   }
-  for (const field of ["totalEpisodes", "currentEpisode"]) optionalNumber(record, store, index, field, errors);
+  for (const field of ["totalEpisodes", "currentEpisode"]) optionalInteger(record, store, index, field, errors, { min: 0 });
   optionalBoolean(record, store, index, "isCritical", errors);
   return errors;
 }
@@ -408,7 +530,7 @@ function validateCourseSession(record, store, index) {
   // D1.10-G: session.date is an indexed CIVIL_DATE (CourseRepository writes
   // getPolicyTodayKey()); a non-canonical value corrupts the date index.
   civilDateString(record, store, index, "date", errors);
-  optionalNumber(record, store, index, "episodeNumber", errors);
+  optionalInteger(record, store, index, "episodeNumber", errors, { min: 1 });
   optionalString(record, store, index, "note", errors);
   return errors;
 }
@@ -451,7 +573,7 @@ function validateGate(record, store, index) {
   for (const field of ["description", "constraintNote", "deadlineNote"]) optionalString(record, store, index, field, errors, { nullable: true });
   // D1.10-H4: evidence links are rendered as clickable anchors.
   civilDateString(record, store, index, "deadline", errors, { nullable: true });
-  if (record.evidenceLink !== undefined && record.evidenceLink !== null && !isSafeExternalUrl(record.evidenceLink)) {
+  if (record.evidenceLink !== undefined && record.evidenceLink !== null && record.evidenceLink !== "" && !isSafeExternalUrl(record.evidenceLink)) {
     errors.push(errorMessage({ store, record: index, field: "evidenceLink", reason: "unsafe or non-http(s) URL", expected: "http:// or https:// URL", actual: typeName(record.evidenceLink) }));
   }
   for (const field of ["dependsOn", "criteria", "linkedRefIds"]) optionalArray(record, store, index, field, errors);
@@ -487,7 +609,11 @@ function validateGate(record, store, index) {
       optionalValueType(criterion.priority, store, index, `criteria[${criterionIndex}].priority`, "finite number", (value) => typeof value === "number" && Number.isFinite(value), errors);
     });
   }
-  for (const field of ["order", "progress"]) optionalNumber(record, store, index, field, errors);
+  optionalInteger(record, store, index, "order", errors, { min: 0 });
+  optionalNumber(record, store, index, "progress", errors);
+  if (record.progress !== undefined && (record.progress < 0 || record.progress > 100)) {
+    errors.push(errorMessage({ store, record: index, field: "progress", reason: "value out of range", expected: "0-100", actual: String(record.progress) }));
+  }
   return errors;
 }
 
@@ -498,6 +624,11 @@ function validateActiveTimer(record, store, index) {
   civilDateString(record, store, index, "dayLogDate", errors);
   optionalNumber(record, store, index, "startTime", errors, { nullable: true });
   optionalNumber(record, store, index, "accumulatedTime", errors);
+  for (const field of ["startTime", "accumulatedTime"]) {
+    if (typeof record[field] === "number" && record[field] < 0) {
+      errors.push(errorMessage({ store, record: index, field, reason: "value out of range", expected: "non-negative finite number", actual: String(record[field]) }));
+    }
+  }
   optionalBoolean(record, store, index, "isRunning", errors);
   for (const field of ["createdAt", "updatedAt"]) optionalString(record, store, index, field, errors);
   return errors;
@@ -553,7 +684,7 @@ function validateLifeWheelScore(record, store, index) {
       errors.push(errorMessage({ store, record: index, field: "month", reason: "hierarchy does not match startDate", expected: String(startDateMonth), actual: typeName(record.month) }));
     }
   }
-  optionalNumber(record, store, index, "week", errors, { nullable: true });
+  optionalInteger(record, store, index, "week", errors, { nullable: true, min: 1, max: 53 });
   return errors;
 }
 
@@ -668,11 +799,13 @@ export function prepareLegacyRecords(tableName, rows, { getHierarchyFields }) {
 // contract. Returns the valid rows plus the indexes that were rejected.
 export function validateLegacyRecords(tableName, records) {
   const validator = RECORD_VALIDATORS[tableName];
-  if (!validator) return { valid: records.slice(), invalid: [] };
+  if (!validator) return { valid: [], invalid: records.map((_, index) => index) };
   const valid = [];
   const invalid = [];
   records.forEach((record, index) => {
-    if (validator(record, tableName, index).length === 0) valid.push(record);
+    const errors = validator(record, tableName, index);
+    validateBoundedShape(record, tableName, index, "$", errors);
+    if (errors.length === 0) valid.push(record);
     else invalid.push(index);
   });
   return { valid, invalid };
@@ -682,6 +815,27 @@ export function validateImportPayload(payload) {
   const errors = [];
   if (!isObject(payload)) {
     throw new Error(errorMessage({ store: "payload", reason: "top-level payload must be an object", expected: "object", actual: typeName(payload) }));
+  }
+
+  try {
+    const payloadBytes = serializedByteLength(payload);
+    if (payloadBytes > MAX_SERIALIZED_PAYLOAD_BYTES) {
+      errors.push(errorMessage({
+        store: "payload",
+        field: "$",
+        reason: "serialized payload too large",
+        expected: `at most ${MAX_SERIALIZED_PAYLOAD_BYTES} bytes`,
+        actual: String(payloadBytes),
+      }));
+    }
+  } catch {
+    errors.push(errorMessage({
+      store: "payload",
+      field: "$",
+      reason: "payload must be JSON-compatible",
+      expected: "acyclic JSON-compatible object",
+      actual: "serialization failed",
+    }));
   }
 
   const tables = isObject(payload.tables) ? payload.tables : payload;
@@ -722,7 +876,9 @@ export function validateImportPayload(payload) {
       continue;
     }
     for (let index = 0; index < records.length; index += 1) {
-      errors.push(...RECORD_VALIDATORS[tableName](records[index], tableName, index));
+      const recordErrors = RECORD_VALIDATORS[tableName](records[index], tableName, index);
+      validateBoundedShape(records[index], tableName, index, "$", recordErrors);
+      errors.push(...recordErrors);
     }
   }
 

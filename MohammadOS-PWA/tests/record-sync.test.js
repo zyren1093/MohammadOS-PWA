@@ -169,7 +169,10 @@ for (const action of scenario.actions ?? []) {
   try {
     if (action.call === "pushPending") result.actions.push({ call: "pushPending", out: await RecordSyncService.pushPending("user-1") });
     else if (action.call === "pullRemote") result.actions.push({ call: "pullRemote", out: await RecordSyncService.pullRemote("user-1") });
-    else if (action.call === "resolveConflict") result.actions.push({ call: "resolveConflict", out: await RecordSyncService.resolveConflict(action.opId, action.choice) });
+    else if (action.call === "resolveConflict") {
+      const opId = action.opId === "op-1" ? (globalThis.__RS.tables.syncOutbox || [])[0]?.opId : action.opId;
+      result.actions.push({ call: "resolveConflict", out: await RecordSyncService.resolveConflict(opId, action.choice) });
+    }
     else if (action.call === "getConflicts") result.actions.push({ call: "getConflicts", out: await RecordSyncService.getConflicts() });
   } catch (error) {
     result.actions.push({ call: action.call, threw: String(error.message).slice(0, 100) });
@@ -359,6 +362,34 @@ test("incoming remote colliding with a pending local mutation is flagged, never 
   assert.equal(out.actions[0].out.status, "conflict");
   assert.equal(out.dayLogs[0].remote, undefined, "remote must not overwrite a pending local change");
   assert.equal(out.actions[1].out.length >= 1, true, "conflict is surfaced for explicit resolution");
+});
+
+test("conflict resolution rejects a server-contract-invalid cloud payload", () => {
+  const out = runRecordProbe({
+    seedOutbox: [UPSERT_MUTATION],
+    seedDayLogs: [{ date: "2026-09-12", entries: [], status: "active", year: 2026, month: 9 }],
+    rpc: {
+      get_sync_record_status: { data: { seeded: true }, error: null },
+      pull_sync_records: {
+        data: {
+          records: [{
+            entity: "dayLogs",
+            entity_id: "2026-09-12",
+            version: 7,
+            payload: { date: "2026-09-12", status: "not-a-server-status" },
+          }],
+          hasMore: false,
+        },
+        error: null,
+      },
+    },
+    actions: [{ call: "pullRemote" }, { call: "resolveConflict", opId: "op-1", choice: "cloud" }],
+  });
+  assert.equal(out.actions[0].out.status, "conflict");
+  assert.ok(out.actions[1].threw, "invalid cloud payload must fail closed during conflict resolution");
+  assert.equal(out.actions[1].out, undefined, "resolution must not claim success");
+  assert.equal(out.dayLogs[0].status, "active", "invalid cloud payload must not overwrite local data");
+  assert.equal(out.outbox[0].status, "conflict", "the conflict must remain available for an explicit safe choice");
 });
 
 // ── §36: malformed server response must not crash or corrupt ──

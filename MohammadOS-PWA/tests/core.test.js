@@ -16,6 +16,7 @@ import {
 } from "../src/utils/schedule.js";
 import { validateHabit } from "../src/domain/validation/habitValidator.js";
 import { validateImportPayload } from "../src/domain/validation/importValidator.js";
+import { calculateHabitUpdates } from "../src/domain/logCalculator.js";
 import {
   createMutation,
   OUTBOX_OPERATIONS,
@@ -199,4 +200,77 @@ test("import validator rejects wrong primitive and nested types", () => {
     () => validateImportPayload({ schedules: [{ id: "schedule-1", dayOfWeek: "monday", schedule: [{ title: "درس", startTime: 9 }] }] }),
     /field=schedule\[0\]\.startTime/
   );
+});
+
+// ── Historical EMA chain integrity (TodayPage allows editing yesterday) ──
+
+function makeHabit(overrides = {}) {
+  return {
+    id: "habit-1",
+    habitStrength: 0.5,
+    lastEmaDate: null,
+    strengthBeforeToday: 0,
+    ...overrides,
+  };
+}
+
+function makeDayLog(dateKey, done, overrides = {}) {
+  return {
+    date: dateKey,
+    entries: [
+      { id: "entry-1", title: "مطالعه", category: "habit", refId: "habit-1", done, isCritical: false },
+    ],
+    ...overrides,
+  };
+}
+
+test("EMA applies a forward signal and is idempotent for same-day recomputes", () => {
+  const habit = makeHabit();
+  const dayLog = makeDayLog("2026-09-17", true);
+
+  const first = calculateHabitUpdates(dayLog, [habit]);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].lastEmaDate, "2026-09-17");
+  assert.equal(first[0].habitStrength, 0.55); // 0.1 * 1 + 0.9 * 0.5
+  assert.equal(first[0].strengthBeforeToday, 0.5);
+
+  // Same-day recompute (idempotent): re-derives from strengthBeforeToday.
+  const processed = { ...habit, ...first[0] };
+  const again = calculateHabitUpdates(dayLog, [processed]);
+  assert.equal(again.length, 1);
+  assert.equal(again[0].habitStrength, 0.55);
+  assert.equal(again[0].strengthBeforeToday, 0.5);
+});
+
+test("EMA refuses to rewrite history when editing a date older than lastEmaDate", () => {
+  // Today (09-18) was already processed; user edits yesterday (09-17).
+  const habit = makeHabit({
+    habitStrength: 0.65,
+    lastEmaDate: "2026-09-18",
+    strengthBeforeToday: 0.55,
+  });
+  const yesterdayLog = makeDayLog("2026-09-17", true);
+
+  const updates = calculateHabitUpdates(yesterdayLog, [habit]);
+  assert.deepEqual(updates, [], "historical edit must not touch the EMA chain");
+});
+
+test("EMA still forward-fills a missed day that extends the chain", () => {
+  // 09-16 processed; user edits 09-17 before today (09-18) is processed.
+  const habit = makeHabit({ habitStrength: 0.5, lastEmaDate: "2026-09-16" });
+  const missedDayLog = makeDayLog("2026-09-17", true);
+
+  const updates = calculateHabitUpdates(missedDayLog, [habit]);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].lastEmaDate, "2026-09-17");
+  assert.equal(updates[0].habitStrength, 0.55);
+});
+
+test("EMA fails closed on a malformed lastEmaDate instead of guessing its order", () => {
+  // An unparsable lastEmaDate cannot prove it is at or before the target
+  // date, so the update must be skipped rather than risk a backward roll.
+  const habit = makeHabit({ lastEmaDate: "garbage" });
+  const dayLog = makeDayLog("2026-09-17", true);
+
+  assert.deepEqual(calculateHabitUpdates(dayLog, [habit]), []);
 });

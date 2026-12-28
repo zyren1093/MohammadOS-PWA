@@ -19,6 +19,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "test": "node --test tests",
+    "supabase:assert-local": "node scripts/assert-local-supabase.mjs",
     "preview": "vite preview",
     "format": "prettier --write \"src/**/*.{js,jsx,css}\""
   },
@@ -47,6 +48,7 @@
     "globals": "^17.7.0",
     "postcss": "^8.5.16",
     "rollup-plugin-visualizer": "^6.0.11",
+    "supabase": "2.117.0",
     "tailwindcss": "^4.3.2",
     "vite": "^8.1.1"
   }

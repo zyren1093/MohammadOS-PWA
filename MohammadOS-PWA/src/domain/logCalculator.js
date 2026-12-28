@@ -87,6 +87,20 @@ export function calculateHabitUpdates(dayLog, habits = []) {
     const habit = habitMap.get(habitId);
     if (!habit) continue;
 
+    // Historical-chain rule: the EMA processes civil days in order. A date
+    // older than the last processed one is history — recomputing it (e.g.
+    // editing yesterday after today was already processed) must not roll
+    // lastEmaDate backward or double-count its signal. Same-day recomputes
+    // stay idempotent; a missed day still forward-fills, extending the chain
+    // to that date. An unparsable lastEmaDate cannot prove its order, so it
+    // also skips (fail closed) instead of risking a backward roll.
+    if (typeof habit.lastEmaDate === "string") {
+      const provablyAtOrBefore =
+        /^\d{4}-\d{2}-\d{2}$/.test(habit.lastEmaDate) &&
+        habit.lastEmaDate <= dateKey;
+      if (!provablyAtOrBefore) continue;
+    }
+
     const doneSignal = entry.done ? 1 : 0;
     const currentStrength =
       typeof habit.habitStrength === "number" ? habit.habitStrength : 0;

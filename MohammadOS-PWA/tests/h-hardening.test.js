@@ -12,7 +12,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { isSafeExternalUrl } from "../src/utils/urlSecurity.js";
+import { assertOptionalSafeExternalUrl, isSafeExternalUrl } from "../src/utils/urlSecurity.js";
 import {
   validateImportPayload,
   validateLegacyRecords,
@@ -53,6 +53,12 @@ test("isSafeExternalUrl rejects script/data/other schemes and tricks", () => {
   ]) {
     assert.equal(isSafeExternalUrl(bad), false, JSON.stringify(bad) + " must be rejected");
   }
+});
+
+test("normal mutation URL guard accepts empty optional links and rejects unsafe schemes", () => {
+  assert.doesNotThrow(() => assertOptionalSafeExternalUrl("", "course.link"));
+  assert.doesNotThrow(() => assertOptionalSafeExternalUrl("https://example.com", "course.link"));
+  assert.throws(() => assertOptionalSafeExternalUrl("javascript:alert(1)", "course.link"), /course\.link/);
 });
 
 // ── H4 at the import boundary: courses.link / gates.evidenceLink ──
@@ -120,6 +126,40 @@ test("nested import structures are bounded at the documented caps", () => {
   );
   assert.doesNotThrow(() =>
     validateImportPayload({ dayLogs: [{ date: "2026-09-12", entries: [], journalNote: "x".repeat(20000) }] })
+  );
+});
+
+test("numeric indexed fields reject NaN, fractions, and out-of-range values", () => {
+  for (const fieldValue of [NaN, Infinity, 2026.5]) {
+    assert.throws(
+      () => validateImportPayload({ dayLogs: [{ date: "2026-09-12", entries: [], year: fieldValue }] }),
+      /field=year/
+    );
+  }
+  assert.throws(
+    () => validateImportPayload({ dayLogs: [{ date: "2026-09-12", entries: [], month: 13 }] }),
+    /field=month/
+  );
+  assert.throws(
+    () => validateImportPayload({ courseSessions: [{ id: "s1", courseId: "c", status: "completed", date: "2026-09-12", createdAt: "x", episodeNumber: 1.5 }] }),
+    /field=episodeNumber/
+  );
+});
+
+test("deep or oversized JSON-compatible values are rejected", () => {
+  let deep = "leaf";
+  for (let i = 0; i < 10; i += 1) deep = { nested: deep };
+  assert.throws(
+    () => validateImportPayload({ drafts: [{ key: "draft-1", course: deep }] }),
+    /nested structure too deep/
+  );
+  assert.throws(
+    () => validateImportPayload({ drafts: [{ key: "draft-1", course: { note: "x".repeat(20001) } }] }),
+    /value too long/
+  );
+  assert.throws(
+    () => validateImportPayload({ drafts: [{ key: "draft-1", blocks: Array.from({ length: 10001 }, () => ({})) }] }),
+    /nested array too large/
   );
 });
 

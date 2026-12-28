@@ -6,6 +6,7 @@ import {
   prepareLegacyRecords,
   validateLegacyRecords,
 } from "../domain/validation/importValidator";
+import { writeCanonicalLegacyBatch } from "./legacyMigrationAdapter";
 
 export const ACTIVE_ACCOUNT_STORAGE_KEY = "mohammados_active_account";
 const LEGACY_DATABASE_NAME = "MohammadOS";
@@ -48,14 +49,10 @@ function readLegacyTable(tableName) {
  * database exactly once. Guest accounts deliberately skip this migration.
  */
 // Tables whose records pass through the canonical import validators.
-// events/logs are write-only telemetry with no domain consumers or
-// invariants (copied as-is, documented in the H report); sync_queue is
-// confirmed dead and intentionally NOT migrated.
 const VALIDATED_LEGACY_TABLES = new Set([
   "habits", "courses", "courseSessions", "fixedEvents", "schedules",
   "dayLogs", "gates", "lifeWheelScores", "activeTimer", "drafts",
 ]);
-const RAW_LEGACY_TABLES = new Set(["events", "logs"]);
 
 export async function migrateLegacyDataToUser(userId, role) {
   const skippedResult = { migrated: false, imported: 0, skipped: 0, skippedByTable: {} };
@@ -69,6 +66,7 @@ export async function migrateLegacyDataToUser(userId, role) {
     let imported = 0;
     let skipped = 0;
     const skippedByTable = {};
+    const migrationBatches = {};
 
     for (const table of db.tables) {
       const rows = await readLegacyTable(table.name);
@@ -78,17 +76,18 @@ export async function migrateLegacyDataToUser(userId, role) {
         const { prepared, skipped: unnormalizable } = prepareLegacyRecords(table.name, rows, { getHierarchyFields });
         const { valid, invalid } = validateLegacyRecords(table.name, prepared);
         let tableSkipped = unnormalizable + invalid.length;
-        if (valid.length > 0) await table.bulkPut(valid);
-        imported += valid.length;
+        if (valid.length > 0) migrationBatches[table.name] = valid;
         skipped += tableSkipped;
         if (tableSkipped > 0) skippedByTable[table.name] = tableSkipped;
-      } else if (RAW_LEGACY_TABLES.has(table.name)) {
-        await table.bulkPut(rows);
-        imported += rows.length;
+      } else {
+        // Telemetry and retired sync rows are not canonical domain data. They
+        // are explicitly quarantined instead of entering through a raw write.
+        skipped += rows.length;
+        skippedByTable[table.name] = (skippedByTable[table.name] || 0) + rows.length;
       }
-      // every other legacy table (e.g. the dead sync_queue) is intentionally
-      // not migrated into the canonical database.
     }
+
+    imported = await writeCanonicalLegacyBatch(db, migrationBatches);
 
     localStorage.setItem(marker, "true");
     return { migrated: true, imported, skipped, skippedByTable };
@@ -736,6 +735,38 @@ db.version(24).stores({
     "id, scheduleMode, dayOfWeek, dateKey, planId, startDate, endDate",
   dayLogs:
     "date, fullDay, year, month, week, dayOfWeek, status, [year+month]",
+  activeTimer: "id, taskRefId, isRunning",
+  gates: "id, title, order",
+  drafts: "key",
+  lifeWheelScores:
+    "id, periodKey, startDate, endDate, year, month, week, [year+month]",
+  importHistory: "id, type, importedAt",
+  events: "id, type, aggregate, aggregateId, createdAt",
+  logs: "id, level, createdAt",
+  sync_queue: "id, eventId, status, createdAt, retryAt",
+  syncMeta: "key",
+  syncOutbox: "opId, entity, entityId, operation, status, createdAt, nextRetryAt, [entity+entityId]",
+  syncTombstones: "[entity+entityId], entity, entityId, version, updatedAt",
+});
+
+/* =========================
+ * v25 — restore the dayLogs [year+month+status] compound index
+ * DayLogRepository.freezeDay() counts the month's grace days with
+ * where({year, month, status}); v22 unintentionally dropped the compound
+ * index, so that query throws a Dexie SchemaError at runtime and the
+ * Grace Day feature fails. Index-only change: no records are read,
+ * transformed, or rewritten.
+ * ========================= */
+db.version(25).stores({
+  habits: "id, date, habitId, domain, lastEmaDate, strengthBeforeToday",
+  courses: "id, name, instructor",
+  courseSessions:
+    "id, courseId, date, episodeNumber, status, [courseId+status]",
+  fixedEvents: "id, dayOfWeek, title, startTime, endTime",
+  schedules:
+    "id, scheduleMode, dayOfWeek, dateKey, planId, startDate, endDate",
+  dayLogs:
+    "date, fullDay, year, month, week, dayOfWeek, status, [year+month], [year+month+status]",
   activeTimer: "id, taskRefId, isRunning",
   gates: "id, title, order",
   drafts: "key",

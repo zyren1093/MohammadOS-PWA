@@ -10,6 +10,7 @@ import {
   getPolicyTodayKey,
   parseCivilDateKey,
 } from "../src/config/timePolicy.js";
+import { isDateKey } from "../src/utils/schedule.js";
 
 const PROJECT_ROOT = process.cwd();
 const TODAY_SOURCE = readFileSync(
@@ -97,6 +98,25 @@ test("Civil Date identity remains exact for Today inputs", () => {
 test("Civil Date yesterday arithmetic preserves month and year boundaries", () => {
   assert.equal(addCivilDaysForExpectation("2026-10-01", -1), "2026-09-30");
   assert.equal(addCivilDaysForExpectation("2027-01-01", -1), "2026-12-31");
+});
+
+test("route-controlled dates accept only canonical valid Civil Dates", () => {
+  assert.equal(isDateKey("2026-09-11"), true);
+  assert.equal(isDateKey("2026-02-30"), false);
+  assert.equal(isDateKey("2026-09-11T00:00:00Z"), false);
+  assert.equal(isDateKey("09/11/2026"), false);
+});
+
+test("TodayPage validates route dates before selecting a DayLog target", () => {
+  const dateIdentitySection = sourceSection(
+    TODAY_SOURCE,
+    "const currentDateKey",
+    "const targetDayEn"
+  );
+
+  assert.match(dateIdentitySection, /isDateKey\(dateParam\)/);
+  assert.match(TODAY_SOURCE, /const isHistorical = Boolean\(dateParam && isDateKey\(dateParam\)\)/);
+  assert.doesNotMatch(dateIdentitySection, /const targetDateKey = dateParam \|\| currentDateKey/);
 });
 
 test("TodayPage uses policy Civil Date for current-day identity", () => {
